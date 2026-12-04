@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import BodyDiagram, { MUSCLE_GROUPS } from './BodyDiagram';
 import { DEFAULT_MODES, DEFAULT_SETTINGS, MODE_LABEL, MODE_ORDER, ROUNDING_LABEL, deriveWeights, liftSettings, maxFrom, pctFor } from '../trainingWeights';
 
+import { apiFetch, serverPath } from '../server';
 function loadSavedMuscles() {
   try {
     const s = localStorage.getItem('forge_muscle_aliases');
@@ -73,7 +74,7 @@ export default function EntryModal({ title, exercises, initial, onSave, onClose 
   // Weights come from My Stats: { endurance_pct, strength_pct, round_to, modes, lifts }
   const [savedWeights, setSavedWeights] = useState(null);
   useEffect(() => {
-    fetch('/api/training-weights').then(r => r.json()).then(setSavedWeights)
+    apiFetch('/api/training-weights').then(r => r.json()).then(setSavedWeights)
       .catch(() => setSavedWeights({ ...DEFAULT_SETTINGS, modes: DEFAULT_MODES, lifts:{} }));
   }, []);
 
@@ -187,7 +188,7 @@ export default function EntryModal({ title, exercises, initial, onSave, onClose 
             </div>}
             {selectedEx.image_path && (
               <div style={{ marginTop:10 }}>
-                <img src={selectedEx.image_path} alt={selectedEx.name}
+                <img src={serverPath(selectedEx.image_path)} alt={selectedEx.name}
                   style={{ maxWidth:'100%', maxHeight:180, borderRadius:8, objectFit:'contain', background:'var(--bg2)', display:'block' }} />
               </div>
             )}

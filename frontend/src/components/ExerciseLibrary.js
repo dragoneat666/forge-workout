@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import ModelViewer from './ModelViewer';
 import BodyDiagram, { MUSCLE_GROUPS } from './BodyDiagram';
 
+import { apiFetch, serverPath } from '../server';
 function loadSavedMuscles() {
   try {
     const s = localStorage.getItem('forge_muscle_aliases');
@@ -25,7 +26,7 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
   const [availableModels, setAvailableModels] = useState([]);
 
   useEffect(() => {
-    fetch('/api/models').then(r => r.json()).then(setAvailableModels).catch(() => {});
+    apiFetch('/api/models').then(r => r.json()).then(setAvailableModels).catch(() => {});
   }, []);
 
   useEffect(() => { api.get('/equipment').then(setAllEquipment); }, []);
@@ -56,11 +57,11 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
 
   const handleDelete = async (id, name) => {
     // First check if used in routines
-    const res = await fetch(`/api/exercises/${id}`, { method:'DELETE' });
+    const res = await apiFetch(`/api/exercises/${id}`, { method:'DELETE' });
     if (res.status === 409) {
       const data = await res.json();
       if (!window.confirm(`"${name}" is used in ${data.usedCount} workout routine${data.usedCount!==1?'s':''}. Delete anyway? It will be removed from those routines.`)) return;
-      await fetch(`/api/exercises/${id}?force=1`, { method:'DELETE' });
+      await apiFetch(`/api/exercises/${id}?force=1`, { method:'DELETE' });
     }
     onReload();
   };
@@ -68,7 +69,7 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
   const handleImageUpload = async (exId, file) => {
     const formData = new FormData();
     formData.append('image', file);
-    await fetch(`/api/exercises/${exId}/image`, { method:'POST', body:formData });
+    await apiFetch(`/api/exercises/${exId}/image`, { method:'POST', body:formData });
     onReload();
     if (selected?.id === exId) {
       const updated = await api.get(`/exercises`);
@@ -219,7 +220,7 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
                       )}
                       {ex.image_path && (
                         <div style={{ marginBottom:10 }}>
-                          <img src={ex.image_path} alt={ex.name}
+                          <img src={serverPath(ex.image_path)} alt={ex.name}
                             style={{ maxWidth:'100%', maxHeight:240, borderRadius:8, objectFit:'contain', background:'var(--bg2)', display:'block' }} />
                           <button className="btn btn-danger btn-sm" style={{ marginTop:6 }}
                             onClick={e => { e.stopPropagation(); handleDeleteImage(ex.id); }}>Remove Image</button>
@@ -245,7 +246,7 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
                         <button className="btn btn-danger btn-sm" style={{ marginTop:6 }}
                           onClick={async e => {
                             e.stopPropagation();
-                            await fetch(`/api/exercises/${ex.id}/model`, {
+                            await apiFetch(`/api/exercises/${ex.id}/model`, {
                               method:'PUT', headers:{'Content-Type':'application/json'},
                               body:JSON.stringify({ model_url:'' })
                             });
@@ -257,7 +258,7 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
                         onClick={e => e.stopPropagation()}
                         onChange={async e => {
                           if (!e.target.value) return;
-                          await fetch(`/api/exercises/${ex.id}/model`, {
+                          await apiFetch(`/api/exercises/${ex.id}/model`, {
                             method:'PUT', headers:{'Content-Type':'application/json'},
                             body:JSON.stringify({ model_url: e.target.value })
                           });
@@ -297,7 +298,7 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
             const created = await api.post('/exercises', rest);
             if (pendingImage && created.id) {
               const fd = new FormData(); fd.append('image', pendingImage);
-              await fetch(`/api/exercises/${created.id}/image`, { method:'POST', body:fd });
+              await apiFetch(`/api/exercises/${created.id}/image`, { method:'POST', body:fd });
             }
             setShowCreate(false); onReload();
           }}
@@ -310,7 +311,7 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
             await api.put(`/exercises/${editEx.id}`, rest);
             if (pendingImage) {
               const fd = new FormData(); fd.append('image', pendingImage);
-              await fetch(`/api/exercises/${editEx.id}/image`, { method:'POST', body:fd });
+              await apiFetch(`/api/exercises/${editEx.id}/image`, { method:'POST', body:fd });
             }
             setEditEx(null); onReload();
           }}
@@ -376,7 +377,7 @@ function ExerciseFormModal({ title, initial, onSave, onClose }) {
   const [availableModels, setAvailableModels] = useState([]);
 
   useEffect(() => {
-    fetch('/api/models').then(r => r.json()).then(setAvailableModels).catch(() => {});
+    apiFetch('/api/models').then(r => r.json()).then(setAvailableModels).catch(() => {});
   }, []);
 
   const handleImageSelect = (file) => {
@@ -433,7 +434,7 @@ function ExerciseFormModal({ title, initial, onSave, onClose }) {
           <div style={{ display:'flex', gap:10, alignItems:'flex-start' }}>
             {imagePreview ? (
               <div style={{ position:'relative' }}>
-                <img src={imagePreview} alt="preview"
+                <img src={serverPath(imagePreview)} alt="preview"
                   style={{ maxHeight:120, maxWidth:200, borderRadius:8, objectFit:'contain', background:'var(--bg3)', display:'block' }} />
                 <button onClick={() => { setPendingImage(null); setImagePreview(null); }}
                   style={{ position:'absolute', top:4, right:4, background:'rgba(0,0,0,0.7)', border:'none',

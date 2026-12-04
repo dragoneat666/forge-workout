@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { ExerciseConflictModal, EquipmentConflictModal } from './ImportConflictModal';
 import { DEFAULT_MODES, MODE_LABEL, MODE_ORDER, ROUND_OPTIONS } from '../trainingWeights';
 
+import { apiFetch } from '../server';
+import { APP_VERSION } from '../version';
 // Global percentages of Max and rounding used for Endurance and Strength training weights,
 // and the sets × reps each type uses unless an exercise has its own
 function TrainingWeightSettings({ api }) {
@@ -100,7 +102,7 @@ export default function SettingsPage({ api }) {
     setDownloading(type);
     try {
       const url = type === 'data' ? '/api/backup/download-data' : '/api/backup/download-images';
-      const res = await fetch(url);
+      const res = await apiFetch(url);
       if (!res.ok) throw new Error('Download failed');
       const blob = await res.blob();
       const cd   = res.headers.get('content-disposition') || '';
@@ -118,7 +120,7 @@ export default function SettingsPage({ api }) {
   const handleBackupNow = async () => {
     setBackingUp(true); setBackupMsg(null);
     try {
-      const r = await fetch('/api/backup/now', { method:'POST' });
+      const r = await apiFetch('/api/backup/now', { method:'POST' });
       const d = await r.json();
       if (r.ok) { setBackupMsg({ type:'success', text:`✓ Backup saved: ${d.data}` }); load(); }
       else setBackupMsg({ type:'error', text:'Backup failed: ' + d.error });
@@ -140,7 +142,7 @@ export default function SettingsPage({ api }) {
     try {
       const text = await file.text();
       const data = JSON.parse(text);
-      const res  = await fetch('/api/backup/restore-json', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data) });
+      const res  = await apiFetch('/api/backup/restore-json', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data) });
       const result = await res.json();
       if (res.ok) setRestoreMsg({ type:'success', text:'✓ Data restored! Refresh the page to see your data.' });
       else setRestoreMsg({ type:'error', text:'Restore failed: ' + result.error });
@@ -155,7 +157,7 @@ export default function SettingsPage({ api }) {
     try {
       const fd = new FormData();
       fd.append('database', file);
-      const res = await fetch('/api/backup/restore-db', { method:'POST', body:fd });
+      const res = await apiFetch('/api/backup/restore-db', { method:'POST', body:fd });
       const result = await res.json();
       if (res.ok) setRestoreMsg({ type:'success', text:'✓ Database swapped. Run "docker compose restart" on your server to complete the restore.' });
       else setRestoreMsg({ type:'error', text:'Restore failed: ' + result.error });
@@ -184,7 +186,7 @@ export default function SettingsPage({ api }) {
           </span>
           <span style={{ fontFamily:"'Barlow Condensed',sans-serif", fontWeight:700, fontSize:13,
             background:'var(--bg4)', border:'1px solid var(--border)', borderRadius:99,
-            padding:'2px 10px', color:'var(--accent)', letterSpacing:1 }}>v0.6</span>
+            padding:'2px 10px', color:'var(--accent)', letterSpacing:1 }}>v{APP_VERSION}</span>
         </div>
         <div style={{ fontSize:13, color:'var(--text3)', marginBottom:12 }}>A self-hosted personal workout tracking application</div>
         <div style={{ background:'#e8ff0010', border:'1px solid #e8ff0030', borderRadius:8, padding:14, marginBottom:12 }}>
@@ -386,7 +388,7 @@ function ExerciseSyncSection({ api }) {
   });
 
   const downloadBlob = async (url, fallbackName) => {
-    const res  = await fetch(url);
+    const res  = await apiFetch(url);
     const blob = await res.blob();
     const cd   = res.headers.get('content-disposition') || '';
     const name = cd.split('filename=')[1]?.replace(/"/g,'') || fallbackName;
@@ -399,7 +401,7 @@ function ExerciseSyncSection({ api }) {
     if (!window.confirm('Push all exercises to your GitHub repo? This overwrites exercises.json in the repo.')) return;
     setSyncing('ex-push'); setMsg(null);
     try {
-      const res = await fetch('/api/exercises/repo/push', { method:'POST' });
+      const res = await apiFetch('/api/exercises/repo/push', { method:'POST' });
       const d   = await res.json();
       setMsg(res.ok ? { type:'success', text:`✓ Pushed ${d.count} exercises to repo` } : { type:'error', text:'Push failed: '+d.error });
     } catch(e) { setMsg({ type:'error', text:e.message }); }
@@ -409,10 +411,10 @@ function ExerciseSyncSection({ api }) {
   const handleExPull = async () => {
     setSyncing('ex-pull'); setMsg(null);
     try {
-      const res  = await fetch('/api/exercises/repo/pull', { method:'POST' });
+      const res  = await apiFetch('/api/exercises/repo/pull', { method:'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      const cr   = await fetch('/api/exercises/check-conflicts', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ exercises:data.exercises }) });
+      const cr   = await apiFetch('/api/exercises/check-conflicts', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ exercises:data.exercises }) });
       const check = await cr.json();
       setShowConflict({ type:'exercise', data:{ exercises:data.exercises, conflicts:check.conflicts, new_count:check.new_count } });
     } catch(e) { setMsg({ type:'error', text:e.message }); }
@@ -425,7 +427,7 @@ function ExerciseSyncSection({ api }) {
       const text = await file.text();
       const parsed = JSON.parse(text);
       const exercises = parsed.exercises || parsed;
-      const cr   = await fetch('/api/exercises/check-conflicts', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ exercises }) });
+      const cr   = await apiFetch('/api/exercises/check-conflicts', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ exercises }) });
       const check = await cr.json();
       setShowConflict({ type:'exercise', data:{ exercises, conflicts:check.conflicts, new_count:check.new_count } });
     } catch(e) { setMsg({ type:'error', text:'Failed to read file: '+e.message }); }
@@ -436,7 +438,7 @@ function ExerciseSyncSection({ api }) {
     if (!window.confirm('Push all equipment to your GitHub repo? This overwrites equipment.json in the repo.')) return;
     setSyncing('eq-push'); setMsg(null);
     try {
-      const res = await fetch('/api/equipment/repo/push', { method:'POST' });
+      const res = await apiFetch('/api/equipment/repo/push', { method:'POST' });
       const d   = await res.json();
       setMsg(res.ok ? { type:'success', text:`✓ Pushed ${d.count} equipment items to repo` } : { type:'error', text:'Push failed: '+d.error });
     } catch(e) { setMsg({ type:'error', text:e.message }); }
@@ -446,10 +448,10 @@ function ExerciseSyncSection({ api }) {
   const handleEqPull = async () => {
     setSyncing('eq-pull'); setMsg(null);
     try {
-      const res  = await fetch('/api/equipment/repo/pull', { method:'POST' });
+      const res  = await apiFetch('/api/equipment/repo/pull', { method:'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
-      const cr   = await fetch('/api/equipment/check-conflicts', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ equipment:data.equipment }) });
+      const cr   = await apiFetch('/api/equipment/check-conflicts', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ equipment:data.equipment }) });
       const check = await cr.json();
       setShowConflict({ type:'equipment', data:{ equipment:data.equipment, conflicts:check.conflicts, new_count:check.new_count } });
     } catch(e) { setMsg({ type:'error', text:e.message }); }
@@ -462,7 +464,7 @@ function ExerciseSyncSection({ api }) {
       const text   = await file.text();
       const parsed = JSON.parse(text);
       const equipment = parsed.equipment || parsed;
-      const cr   = await fetch('/api/equipment/check-conflicts', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ equipment }) });
+      const cr   = await apiFetch('/api/equipment/check-conflicts', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ equipment }) });
       const check = await cr.json();
       setShowConflict({ type:'equipment', data:{ equipment, conflicts:check.conflicts, new_count:check.new_count } });
     } catch(e) { setMsg({ type:'error', text:'Failed to read file: '+e.message }); }
@@ -474,11 +476,11 @@ function ExerciseSyncSection({ api }) {
     const resolution = resolutions.applyAll || 'keep';
     try {
       if (type === 'exercise') {
-        const res    = await fetch('/api/exercises/import', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ exercises:data.exercises, conflict_resolution:resolution }) });
+        const res    = await apiFetch('/api/exercises/import', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ exercises:data.exercises, conflict_resolution:resolution }) });
         const result = await res.json();
         setMsg({ type:'success', text:`✓ ${result.added} added, ${result.kept} kept, ${result.overwritten} overwritten, ${result.duplicated} duplicated` });
       } else {
-        const res    = await fetch('/api/equipment/import', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ equipment:data.equipment, conflict_resolution:resolution }) });
+        const res    = await apiFetch('/api/equipment/import', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ equipment:data.equipment, conflict_resolution:resolution }) });
         const result = await res.json();
         setMsg({ type:'success', text:`✓ ${result.added} added, ${result.kept} kept, ${result.overwritten} overwritten` });
       }

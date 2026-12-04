@@ -11,17 +11,26 @@ import WeightTracker   from './components/WeightTracker';
 import StatsPage       from './components/StatsPage';
 import EquipmentLibrary from './components/EquipmentLibrary';
 import SettingsPage     from './components/SettingsPage';
+import { ServerSetup, UpdateBanner, needsServer, useAndroidBack } from './components/AppShell';
+import { apiFetch } from './server';
 import './App.css';
 
 export function useApi() {
-  const get  = useCallback(p => fetch(`/api${p}`).then(r => r.json()), []);
-  const post = useCallback((p,b) => fetch(`/api${p}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json()), []);
-  const put  = useCallback((p,b) => fetch(`/api${p}`,{method:'PUT', headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json()), []);
-  const del  = useCallback(p => fetch(`/api${p}`,{method:'DELETE'}).then(r=>r.json()), []);
+  const get  = useCallback(p => apiFetch(`/api${p}`).then(r => r.json()), []);
+  const post = useCallback((p,b) => apiFetch(`/api${p}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json()), []);
+  const put  = useCallback((p,b) => apiFetch(`/api${p}`,{method:'PUT', headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json()), []);
+  const del  = useCallback(p => apiFetch(`/api${p}`,{method:'DELETE'}).then(r=>r.json()), []);
   return { get, post, put, del };
 }
 
 export default function App() {
+  // The Android app first asks which server to use.
+  const [setup, setSetup] = useState(needsServer);
+  if (setup) return <ServerSetup onDone={() => setSetup(false)} />;
+  return <ForgeApp />;
+}
+
+function ForgeApp() {
   const [view,        setView]        = useState('home');
   const [selectedDay,     setSelectedDay]     = useState(null);
   const [selectedRoutine,  setSelectedRoutine]  = useState(null);
@@ -71,6 +80,8 @@ export default function App() {
     setDrawerOpen(false);
   };
 
+  useAndroidBack({ drawerOpen, closeDrawer: () => setDrawerOpen(false), view, goHome: () => navigate('home') });
+
   const isActive = (id) => view === id || (id === 'days' && view === 'day') || (id === 'routines' && view === 'routine');
 
   return (
@@ -118,6 +129,9 @@ export default function App() {
         </div>
       )}
 
+      {/* Android app only: shows when the server has a newer build */}
+      <UpdateBanner />
+
       <main className="app-main">
         {view==='home' && <HomePage onNavigate={navigate} api={api} />}
         {view==='days' && (
@@ -136,7 +150,7 @@ export default function App() {
           <RoutineList key={routineListKey} days={days}
             onSelectRoutine={r=>{setSelectedRoutine(r);setView('routine');}}
             onResume={async (sessionId, routine) => {
-              const res = await fetch(`/api/routine-sessions/${sessionId}/resume`).then(r=>r.json());
+              const res = await apiFetch(`/api/routine-sessions/${sessionId}/resume`).then(r=>r.json());
               setSelectedRoutine({...routine, resumeSession: res});
               setView('routine');
             }}

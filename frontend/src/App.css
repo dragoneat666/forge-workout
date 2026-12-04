@@ -485,3 +485,22 @@ textarea.form-input {
   .hamburger-btn { display: none !important; }
   .desktop-nav { display: flex !important; }
 }
+
+/* ── Android app ─────────────────────────────────────────────────────────── */
+/* The app draws under the status bar and the gesture bar; keep things clear of
+   them. Capacitor provides the --safe-area-* values, newer WebViews the env()
+   ones. In a browser they are all 0, so none of this changes the website. */
+:root {
+  --safe-top:    max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+  --safe-right:  max(env(safe-area-inset-right, 0px), var(--safe-area-inset-right, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+  --safe-left:   max(env(safe-area-inset-left, 0px), var(--safe-area-inset-left, 0px));
+}
+.app { padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left); }
+.app-header { padding-top: var(--safe-top); height: calc(58px + var(--safe-top)); }
+.drawer { padding-top: var(--safe-top); padding-bottom: var(--safe-bottom); }
+.modal-backdrop { padding-top: calc(20px + var(--safe-top)); padding-bottom: calc(20px + var(--safe-bottom)); }
+
+.update-banner { display: block; background: var(--accent); color: var(--bg); text-align: center; padding: 10px 16px; font-weight: 700; text-decoration: none; }
+.server-setup { min-height: 100vh; display: grid; place-items: center; padding: calc(20px + var(--safe-top)) 16px calc(20px + var(--safe-bottom)); }
+.server-setup .card { width: 100%; max-width: 420px; }

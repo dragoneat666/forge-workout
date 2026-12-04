@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 
+import { serverPath } from '../server';
 export default function ModelViewer({ modelUrl, height = 400 }) {
   const mountRef   = useRef(null);
   const sceneRef   = useRef(null);
@@ -70,7 +71,7 @@ export default function ModelViewer({ modelUrl, height = 400 }) {
         // Load GLB model
         const loader = new GLTFLoader();
         loader.load(
-          modelUrl,
+          serverPath(modelUrl),
           (gltf) => {
             const model = gltf.scene;
 

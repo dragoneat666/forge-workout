@@ -3,6 +3,7 @@ import ActiveRoutine from './ActiveRoutine';
 import WorkoutModePicker from './WorkoutModePicker';
 import { MODE_LABEL, hasLifts } from '../trainingWeights';
 
+import { apiFetch } from '../server';
 export default function RoutineDetail({ routine: initialRoutine, days, onBack, onReload, api, initialSession=null }) {
   const [routine,       setRoutine]       = useState(initialRoutine);
   const [showAddDay,    setShowAddDay]    = useState(false);
@@ -116,7 +117,7 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
     <div>
       <div className="flex-between mb-16">
         <div className="flex-center gap-12">
-          <button className="btn btn-ghost btn-sm" onClick={onBack}>← Back</button>
+          <button className="btn btn-ghost btn-sm" data-back onClick={onBack}>← Back</button>
           <div>
             <h1 className="section-title" style={{ marginBottom:0 }}>{routine.name}</h1>
             {routine.description && <div className="text-muted text-sm">{routine.description}</div>}
@@ -221,7 +222,7 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
         <SessionEditModal
           session={editSession}
           onSave={async (updates) => {
-            await fetch(`/api/routine-sessions/${editSession.id}/edit`, {
+            await apiFetch(`/api/routine-sessions/${editSession.id}/edit`, {
               method:'PUT', headers:{'Content-Type':'application/json'},
               body: JSON.stringify(updates),
             });

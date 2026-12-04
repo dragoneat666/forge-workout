@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { MODE_LABEL } from '../trainingWeights';
 
+import { apiFetch } from '../server';
 const EFFORT_LABELS = { easy:'Easy', moderate:'Moderate', hard:'Hard', sprint:'Sprint' };
 const EFFORT_COLORS = { easy:'#34c759', moderate:'#ffaa00', hard:'#ff6b6b', sprint:'#ff2d55' };
 
@@ -51,7 +52,7 @@ export default function ActiveRoutine({ session, routine, days, onComplete, onBa
     saveRef.current = setInterval(() => {
       const cardioTimers = {};
       Object.entries(cardioTimerRefs.current).forEach(([id, data]) => { if (data) cardioTimers[id] = data; });
-      fetch(`/api/routine-sessions/${routine_session_id}/progress`, {
+      apiFetch(`/api/routine-sessions/${routine_session_id}/progress`, {
         method:'PUT', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({ elapsed_seconds: elapsedRef.current, cardio_timers: cardioTimers })
       }).catch(()=>{});
@@ -102,7 +103,7 @@ export default function ActiveRoutine({ session, routine, days, onComplete, onBa
     <div>
       <div className="flex-between mb-16">
         <div className="flex-center gap-12">
-          <button className="btn btn-ghost btn-sm" onClick={() => {
+          <button className="btn btn-ghost btn-sm" data-back onClick={() => {
             if (window.confirm('End routine without completing?')) onBack();
           }}>← Back</button>
           <div>

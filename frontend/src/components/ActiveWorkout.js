@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { DEFAULT_MODES, MODE_LABEL, deriveWeights, liftSettings } from '../trainingWeights';
 
+import { apiFetch, serverPath } from '../server';
 function playChime() {
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -62,7 +63,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
       Object.entries(cardioTimerRefs.current).forEach(([id, data]) => {
         if (data) cardioTimers[id] = data;
       });
-      fetch(`/api/sessions/${session.id}/progress`, {
+      apiFetch(`/api/sessions/${session.id}/progress`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ elapsed_seconds: elapsedRef.current, cardio_timers: cardioTimers }),
@@ -197,7 +198,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
       {/* Header */}
       <div className="flex-between mb-16">
         <div className="flex-center gap-12">
-          <button className="btn btn-ghost btn-sm" onClick={() => {
+          <button className="btn btn-ghost btn-sm" data-back onClick={() => {
             if (window.confirm('End workout without completing?')) onBack();
           }}>← Back</button>
           <div>
@@ -723,7 +724,7 @@ function ExerciseExpand({ ex }) {
         </p>
       )}
       {ex.image_path && (
-        <img src={`/uploads/${ex.image_path.split('/').pop()}`} alt={ex.exercise_name}
+        <img src={serverPath(`/uploads/${ex.image_path.split('/').pop()}`)} alt={ex.exercise_name}
           style={{ maxWidth:'100%', maxHeight:200, borderRadius:6, marginBottom:10, display:'block' }} />
       )}
       {((ex.primary_muscles||[]).length > 0 || (ex.secondary_muscles||[]).length > 0) && (
@@ -758,7 +759,7 @@ function ExercisePreview({ ex }) {
       {open && (
         <div style={{ marginTop:8 }}>
           {ex.exercise_description && <p style={{ fontSize:12, color:'var(--text2)', marginBottom:8, lineHeight:1.6 }}>{ex.exercise_description}</p>}
-          {ex.image_path && <img src={ex.image_path} alt={ex.exercise_name}
+          {ex.image_path && <img src={serverPath(ex.image_path)} alt={ex.exercise_name}
             style={{ maxWidth:'100%', maxHeight:250, borderRadius:8, objectFit:'contain', background:'var(--bg2)', display:'block' }} />}
         </div>
       )}

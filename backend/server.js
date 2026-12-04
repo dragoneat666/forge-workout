@@ -2091,6 +2091,62 @@ app.get('/api/models', (req, res) => {
   } catch(e) { res.json([]); }
 });
 
+// ── Android app ───────────────────────────────────────────────────────────────
+//   GET /api/health         { status:'ok', app:'forge' } — the app checks the
+//                           server address typed in on first launch with this
+//   GET /download           a page to open in the phone's browser, with an
+//                           install button
+//   GET /download/forge.apk the app itself
+//   GET /api/app/latest     { versionCode, versionName } of the app on the
+//                           server, so the installed app can say "update ready"
+// The app is built and signed on the server (build-app.ps1 in the stack folder),
+// which leaves forge.apk and version.json in the folder mounted at APK_DIR.
+const APK_DIR = process.env.APK_DIR || '/app/apk';
+const APK_NAME = 'forge.apk';
+function apkInfo() {
+  try {
+    const info = JSON.parse(fs.readFileSync(path.join(APK_DIR, 'version.json'), 'utf8'));
+    if (!fs.existsSync(path.join(APK_DIR, APK_NAME))) return null;
+    return { versionCode: Number(info.versionCode) || 0, versionName: String(info.versionName || '') };
+  } catch { return null; }
+}
+const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+
+app.get('/api/health', (req, res) => res.json({ status:'ok', app:'forge' }));
+app.get('/api/app/latest', (req, res) => res.json(apkInfo() || {}));
+app.get(`/download/${APK_NAME}`, (req, res) => {
+  const file = path.join(APK_DIR, APK_NAME);
+  if (!fs.existsSync(file)) return res.status(404).json({ error:'No app has been built yet' });
+  res.type('application/vnd.android.package-archive').download(file, APK_NAME);
+});
+app.get('/download', (req, res) => {
+  const info = apkInfo();
+  const server = escapeHtml(`${req.protocol}://${req.get('host')}`);
+  res.type('html').send(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forge app</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0a0a0c; color: #f0f0f5; margin: 0; padding: 24px; line-height: 1.5; }
+  main { max-width: 480px; margin: 0 auto; }
+  h1 { font-size: 1.4rem; letter-spacing: 1px; }
+  .btn { display: inline-block; background: #e8ff00; color: #0a0a0c; text-decoration: none; padding: 12px 20px; border-radius: 10px; font-weight: 800; }
+  li { margin-bottom: 6px; }
+  .muted { color: #8a8a9a; }
+</style></head>
+<body><main>
+<h1>⚡ FORGE for Android</h1>
+${info ? `<p>Version ${escapeHtml(info.versionName)}</p>
+<p><a class="btn" href="download/${APK_NAME}">Download the app</a></p>
+<ol>
+  <li>Tap the button, then open the downloaded file.</li>
+  <li>If Android asks, allow installing apps from this browser.</li>
+  <li>The first time the app opens, type in the server's address: <b>${server}</b></li>
+</ol>
+<p class="muted">The app needs NetBird connected, like the website.</p>`
+    : '<p>No app has been built yet.</p>'}
+</main></body></html>`);
+});
+
 // ── Static / Frontend ─────────────────────────────────────────────────────────
 app.use(express.static(frontendBuild));
 app.get('*', (req, res) => res.sendFile(path.join(frontendBuild, 'index.html')));

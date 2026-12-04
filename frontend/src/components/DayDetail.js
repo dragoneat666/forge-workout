@@ -5,6 +5,7 @@ import ActiveWorkout from './ActiveWorkout';
 import WorkoutModePicker from './WorkoutModePicker';
 import { MODE_LABEL, MODE_ORDER, hasLifts } from '../trainingWeights';
 
+import { apiFetch, serverPath } from '../server';
 export default function DayDetail({ day, exercises, onBack, onReload, api }) {
   const [showAdd,       setShowAdd]       = useState(false);
   const [editEntry,     setEditEntry]     = useState(null);
@@ -118,7 +119,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
     <div>
       <div className="flex-between mb-16">
         <div className="flex-center gap-12">
-          <button className="btn btn-ghost btn-sm" onClick={onBack}>← Back</button>
+          <button className="btn btn-ghost btn-sm" data-back onClick={onBack}>← Back</button>
           <div>
             <h1 className="section-title" style={{ marginBottom:0 }}>{day.name}</h1>
             {day.description && <div className="text-muted text-sm">{day.description}</div>}
@@ -224,7 +225,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
                           </p>
                         )}
                         {entry.image_path && (
-                          <img src={entry.image_path} alt={entry.exercise_name}
+                          <img src={serverPath(entry.image_path)} alt={entry.exercise_name}
                             style={{ maxWidth:'100%', maxHeight:300, borderRadius:8, objectFit:'contain', background:'var(--bg3)' }} />
                         )}
                         {!entry.exercise_description && !entry.image_path && (
@@ -320,7 +321,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
         <SessionEditModal
           session={editSession}
           onSave={async (updates) => {
-            await fetch(`/api/sessions/${editSession.id}/edit`, {
+            await apiFetch(`/api/sessions/${editSession.id}/edit`, {
               method:'PUT', headers:{'Content-Type':'application/json'},
               body: JSON.stringify(updates),
             });
