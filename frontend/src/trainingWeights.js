@@ -9,6 +9,14 @@ export const TRAINING_TYPES = [
   { key: 'strength',  label: 'Strength Training',  color: '#ff8c5a' },
   { key: 'endurance', label: 'Endurance Training', color: '#4aa3ff' },
 ];
+// A workout is started as Endurance or Strength: each lift then uses that type's
+// weight from My Stats and its sets × reps (the exercise's own, or these defaults,
+// which Settings can change). Same numbers as MODE_DEFAULTS in backend/server.js.
+export const DEFAULT_MODES = { endurance: { sets: 4, reps: 16 }, strength: { sets: 3, reps: 12 } };
+export const MODE_ORDER = ['endurance', 'strength'];
+export const MODE_LABEL = { endurance: 'Endurance', strength: 'Strength' };
+// Does this workout (its entries) have any lifts, so Endurance vs Strength matters?
+export const hasLifts = entries => (entries || []).some(e => e.exercise_type !== 'cardio' && e.ex_type !== 'cardio');
 
 // Epsilon absorbs float error so an exact multiple (e.g. 64.99999999 of 5) isn't pushed a step
 const roundDownTo = (w, inc) => Math.floor(w / inc + 1e-9) * inc;

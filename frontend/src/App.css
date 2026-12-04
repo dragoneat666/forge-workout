@@ -166,6 +166,45 @@ body { background: var(--bg); color: var(--text); font-family: 'Barlow', sans-se
 .weight-col-value { font-family: 'Barlow Condensed', sans-serif; font-weight: 800; font-size: 20px; }
 .weight-editor { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .lift-pcts { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 12px; }
+
+/* ── Endurance / Strength workouts ── */
+.mode-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.mode-choice { position: relative; text-align: left; cursor: pointer; background: var(--bg3); border: 2px solid var(--border); border-radius: var(--radius-lg); padding: 16px; color: var(--text); font: inherit; transition: border-color 0.15s, background 0.15s; }
+.mode-choice:hover, .mode-choice:focus-visible { outline: none; }
+.mode-choice.endurance:hover, .mode-choice.endurance:focus-visible { border-color: #4aa3ff; background: #0a84ff10; }
+.mode-choice.strength:hover,  .mode-choice.strength:focus-visible  { border-color: #ff8c5a; background: #ff6b3510; }
+.mode-choice-name { font-family: 'Barlow Condensed', sans-serif; font-size: 24px; font-weight: 800; text-transform: uppercase; letter-spacing: 1px; }
+.mode-choice.endurance .mode-choice-name { color: #4aa3ff; }
+.mode-choice.strength  .mode-choice-name { color: #ff8c5a; }
+.mode-choice-detail { font-size: 13px; color: var(--text2); margin-top: 2px; }
+.mode-choice-last { position: absolute; top: 10px; right: 10px; font-size: 10px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: var(--text3); }
+.mode-preview { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; max-height: 40vh; overflow-y: auto; }
+.mode-preview-row { display: grid; grid-template-columns: minmax(0, 1fr) 96px 96px; gap: 8px; align-items: baseline; font-size: 12px; padding: 5px 0; border-bottom: 1px solid var(--bg4); }
+.mode-preview-row.head { font-size: 10px; letter-spacing: 1px; text-transform: uppercase; color: var(--text3); border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--bg2); }
+.mode-preview-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text2); }
+.mode-preview-row .e { color: #4aa3ff; }
+.mode-preview-row .s { color: #ff8c5a; }
+.mode-preview-row.head .e, .mode-preview-row.head .s { color: var(--text3); }
+.mode-plans { display: flex; gap: 6px; flex-wrap: wrap; }
+.mode-plan { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; font-size: 12px; border-radius: 6px; padding: 2px 8px; border: 1px solid var(--border); background: var(--bg4); color: var(--text2); }
+.mode-plan strong { color: var(--text); }
+.mode-plan.endurance .mode-plan-label { color: #4aa3ff; }
+.mode-plan.strength  .mode-plan-label { color: #ff8c5a; }
+.mode-plan-label { font-size: 10px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
+.mode-plan-custom { font-size: 10px; color: var(--text3); }
+.plan-grid { display: grid; grid-template-columns: 92px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px 10px; align-items: center; }
+.plan-grid .form-input { padding-left: 8px; padding-right: 8px; }
+.plan-grid-head { font-size: 10px; font-weight: 600; letter-spacing: 1.5px; text-transform: uppercase; color: var(--text3); }
+.plan-grid-mode { font-family: 'Barlow Condensed', sans-serif; font-weight: 800; font-size: 16px; text-transform: uppercase; }
+.plan-grid-mode.endurance { color: #4aa3ff; }
+.plan-grid-mode.strength  { color: #ff8c5a; }
+.plan-grid-mode small { display: block; font-family: 'Barlow', sans-serif; font-weight: 500; font-size: 10px; color: var(--text3); text-transform: none; letter-spacing: 0; }
+.plan-reset { grid-column: 2 / -1; font-size: 11px; color: var(--text3); margin-top: -4px; }
+@media (max-width: 480px) {
+  .mode-choices { grid-template-columns: 1fr; }
+  .mode-preview-row { grid-template-columns: minmax(0, 1fr) 78px 78px; font-size: 11px; }
+  .plan-grid { grid-template-columns: 74px minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px 6px; }
+}
 @media (max-width: 480px) {
   .weight-cols { gap: 6px; }
   .weight-col { min-width: 40px; }
@@ -415,6 +454,9 @@ textarea.form-input {
   .day-grid {
     grid-template-columns: 1fr !important;
   }
+
+  /* Page headers: let the buttons drop under the title instead of running off screen */
+  .flex-between.mb-16 { flex-wrap: wrap; gap: 8px; }
 
   .form-row {
     flex-direction: column;

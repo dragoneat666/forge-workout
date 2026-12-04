@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import ActiveRoutine from './ActiveRoutine';
+import WorkoutModePicker from './WorkoutModePicker';
+import { MODE_LABEL, hasLifts } from '../trainingWeights';
 
 export default function RoutineDetail({ routine: initialRoutine, days, onBack, onReload, api, initialSession=null }) {
   const [routine,       setRoutine]       = useState(initialRoutine);
@@ -10,6 +12,7 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
   const [editSession,   setEditSession]   = useState(null);
   const [dragIdx,       setDragIdx]       = useState(null);
   const [dragOverIdx,   setDragOverIdx]   = useState(null);
+  const [pickMode,      setPickMode]      = useState(false);
 
   const load = () => {
     api.get('/routines').then(rs => {
@@ -31,8 +34,15 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
     load();
   };
 
+  // One Endurance/Strength choice covers every workout in the routine
+  const routineEntries = (routine.days || []).flatMap(d => d.entries || []);
   const handleBeginRoutine = async () => {
-    const session = await api.post(`/routines/${routine.id}/sessions`, {});
+    if (hasLifts(routineEntries)) setPickMode(true);
+    else await startRoutine('');
+  };
+  const startRoutine = async (trainingType) => {
+    const session = await api.post(`/routines/${routine.id}/sessions`, { training_type: trainingType });
+    setPickMode(false);
     setActiveSession(session);
   };
 
@@ -174,6 +184,7 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
                       Session {s.session_number} ({formatDate(s.started_at)})
                     </div>
                     <div style={{ fontSize:12, color:'var(--text3)', marginTop:2 }}>
+                      {s.training_type && <span className={`training-badge ${s.training_type}`} style={{ marginRight:6 }}>{MODE_LABEL[s.training_type]}</span>}
                       {s.completed_at ? `Completed · ${formatDuration(s.duration_seconds)}` : '⚡ In progress'}
                     </div>
                   </div>
@@ -199,6 +210,11 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
           </div>
         )}
       </div>
+
+      {pickMode && (
+        <WorkoutModePicker title={routine.name} entries={routineEntries} lastType={routine.last_training_type}
+          api={api} onPick={startRoutine} onClose={() => setPickMode(false)} />
+      )}
 
       {/* Session edit modal */}
       {editSession && (

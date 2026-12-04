@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { DEFAULT_MODES, MODE_LABEL, deriveWeights, liftSettings } from '../trainingWeights';
 
 function playChime() {
   try {
@@ -35,6 +36,10 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
   const [completing,   setCompleting]   = useState(false);
   // Weight editing: { exId, value, updateRoutine }
   const [editingWeight, setEditingWeight] = useState(null);
+  // Sets × reps editing: { exId, sets, reps }
+  const [editingPlan,   setEditingPlan]   = useState(null);
+  // Endurance or Strength, picked when the workout started ('' = older sessions)
+  const mode = sessionData.training_type || '';
   const timerRef        = useRef(null);
   const saveRef         = useRef(null);
   const cardioTimerRefs = useRef({});
@@ -96,27 +101,38 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
     }));
   };
 
-  // Save weight change to backend, optionally update routine
-  const saveWeightChange = async (ex, updateRoutine) => {
-    // Update session exercise weight
-    await api.put(`/session-exercises/${ex.id}/weight`, { weight: ex.weight, update_routine: updateRoutine });
-    setEditingWeight(null);
+  // Update sets × reps locally for an exercise
+  const clampCount = (v, max, fallback) => Math.min(max, Math.max(1, parseInt(v) || fallback));
+  const updatePlan = (exId, sets, reps) => {
+    setSessionData(prev => ({
+      ...prev,
+      exercises: prev.exercises.map(e =>
+        e.id === exId ? { ...e, sets: clampCount(sets, 20, e.sets), reps: clampCount(reps, 200, e.reps), planChanged: true } : e
+      )
+    }));
   };
 
   const toggleExercise = async (ex) => {
-    // If weight was changed, ask if they want to update routine
-    if (ex.weightChanged && !editingWeight) {
-      const update = window.confirm(
-        `You changed the weight to ${ex.weight} lbs.\n\nUpdate weight for future sessions too?`
-      );
-      await saveWeightChange(ex, update);
+    // A changed weight or sets × reps is saved for this session, and (if they say so)
+    // for future workouts of the same type too. Exercises added just for this
+    // session have nothing to update, so they don't ask.
+    if ((ex.weightChanged || ex.planChanged) && !editingWeight && !editingPlan) {
+      let update = false;
+      if (ex.entry_id) {
+        const changes = [ex.weightChanged && `${ex.weight} lbs`, ex.planChanged && `${ex.sets} sets × ${ex.reps} reps`].filter(Boolean);
+        update = window.confirm(
+          `You changed this to ${changes.join(', ')}.\n\nUse that for future ${mode ? `${MODE_LABEL[mode]} workouts` : 'sessions'} too?`
+        );
+      }
+      if (ex.weightChanged) await api.put(`/session-exercises/${ex.id}/weight`, { weight: ex.weight, update_routine: update });
+      if (ex.planChanged)   await api.put(`/session-exercises/${ex.id}/plan`, { sets: ex.sets, reps: ex.reps, update_routine: update });
     }
     const newVal = !ex.completed;
     await api.put(`/session-exercises/${ex.id}/complete`, { completed: newVal });
     setSessionData(prev => ({
       ...prev,
       exercises: prev.exercises.map(e =>
-        e.id === ex.id ? { ...e, completed: newVal, weightChanged: false } : e
+        e.id === ex.id ? { ...e, completed: newVal, weightChanged: false, planChanged: false } : e
       )
     }));
   };
@@ -186,7 +202,10 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
           }}>← Back</button>
           <div>
             <h1 className="section-title" style={{ marginBottom:0 }}>{day.name}</h1>
-            <div style={{ fontSize:12, color:'var(--text3)' }}>Session {sessionData.session_number}</div>
+            <div style={{ fontSize:12, color:'var(--text3)' }}>
+              Session {sessionData.session_number}
+              {mode && <span className={`training-badge ${mode}`} style={{ marginLeft:8 }}>{MODE_LABEL[mode]}</span>}
+            </div>
           </div>
         </div>
         <div style={{ display:'flex', alignItems:'center', gap:12 }}>
@@ -274,7 +293,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
                           ) : (
                             <button
                               onClick={() => setEditingWeight({ exId: ex.id, value: ex.weight })}
-                              style={{ background:'none', border:'none', cursor:'pointer', padding:0, display:'flex', alignItems:'center', gap:4 }}
+                              style={{ background:'none', border:'none', cursor:'pointer', padding:0, display:'flex', alignItems:'center', gap:4, color:'var(--text)' }}
                               title="Tap to edit weight">
                               <strong style={{ color: ex.weightChanged ? 'var(--accent)' : 'inherit', fontSize:15 }}>
                                 {ex.weight}
@@ -283,9 +302,34 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
                               <span style={{ fontSize:11, color:'var(--text3)', marginLeft:2 }}>✏️</span>
                             </button>
                           )}
-                          {!isCardio && <span className="entry-stat">
-                            <strong>{ex.sets}</strong> sets × <strong>{ex.reps}</strong> reps
-                          </span>}
+                          {editingPlan?.exId === ex.id ? (
+                            <div style={{ display:'flex', alignItems:'center', gap:6 }}>
+                              {['sets', 'reps'].map((f, i) => (
+                                <React.Fragment key={f}>
+                                  {i === 1 && <span style={{ color:'var(--text3)' }}>×</span>}
+                                  <input type="number" min="1" max={f === 'sets' ? 20 : 200} aria-label={f}
+                                    value={editingPlan[f]} autoFocus={i === 0}
+                                    onChange={e => setEditingPlan(prev => ({ ...prev, [f]: e.target.value }))}
+                                    onKeyDown={e => {
+                                      if (e.key === 'Enter') { updatePlan(ex.id, editingPlan.sets, editingPlan.reps); setEditingPlan(null); }
+                                      if (e.key === 'Escape') setEditingPlan(null);
+                                    }}
+                                    style={{ width:56, background:'var(--bg2)', border:'1px solid var(--accent)',
+                                      borderRadius:6, color:'var(--text)', padding:'4px 6px', fontSize:14, fontWeight:700 }} />
+                                </React.Fragment>
+                              ))}
+                              <button className="btn btn-primary btn-sm" onClick={() => { updatePlan(ex.id, editingPlan.sets, editingPlan.reps); setEditingPlan(null); }}>✓</button>
+                              <button className="btn btn-ghost btn-sm" onClick={() => setEditingPlan(null)}>✕</button>
+                            </div>
+                          ) : (
+                            <button className="entry-stat"
+                              onClick={() => setEditingPlan({ exId: ex.id, sets: ex.sets, reps: ex.reps })}
+                              style={{ background:'none', border:'none', cursor:'pointer', padding:0, color:'inherit', font:'inherit' }}
+                              title="Tap to change sets × reps">
+                              <strong style={{ color: ex.planChanged ? 'var(--accent)' : 'inherit' }}>{ex.sets}</strong> sets × <strong style={{ color: ex.planChanged ? 'var(--accent)' : 'inherit' }}>{ex.reps}</strong> reps
+                              <span style={{ fontSize:11, color:'var(--text3)', marginLeft:4 }}>✏️</span>
+                            </button>
+                          )}
                         </div>
                       )}
 
@@ -426,7 +470,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
       )}
 
       {showAddEx && (
-        <AddExerciseModal exercises={exercises} onSave={handleAddExercise} onClose={() => setShowAddEx(false)} />
+        <AddExerciseModal exercises={exercises} mode={mode} api={api} onSave={handleAddExercise} onClose={() => setShowAddEx(false)} />
       )}
     </div>
   );
@@ -722,13 +766,31 @@ function ExercisePreview({ ex }) {
   );
 }
 
-function AddExerciseModal({ exercises, onSave, onClose }) {
+// In an Endurance/Strength workout a picked lift starts at that type's weight from
+// My Stats and the type's default sets × reps
+function AddExerciseModal({ exercises, mode='', api, onSave, onClose }) {
   const [exerciseId,   setExerciseId]   = useState('');
   const [weight,       setWeight]       = useState(0);
-  const [sets,         setSets]         = useState(3);
-  const [reps,         setReps]         = useState(10);
+  const [sets,         setSets]         = useState(mode ? DEFAULT_MODES[mode].sets : 3);
+  const [reps,         setReps]         = useState(mode ? DEFAULT_MODES[mode].reps : 10);
   const [addToRoutine, setAddToRoutine] = useState(false);
   const [search,       setSearch]       = useState('');
+  const [tw,           setTw]           = useState(null); // /api/training-weights
+
+  useEffect(() => {
+    if (!mode) return;
+    api.get('/training-weights').then(t => {
+      setTw(t);
+      if (t?.modes?.[mode]) { setSets(t.modes[mode].sets); setReps(t.modes[mode].reps); }
+    }).catch(() => {});
+  }, []); // eslint-disable-line
+
+  const pickExercise = id => {
+    setExerciseId(id);
+    const ex = exercises.find(e => e.id === parseInt(id));
+    if (!mode || !tw || !ex || ex.exercise_type === 'cardio') return;
+    setWeight(deriveWeights(tw.lifts?.[ex.id]?.max_weight, liftSettings(tw, ex.id))[mode] || 0);
+  };
 
   const filtered = exercises.filter(e => !search.trim() || e.name.toLowerCase().includes(search.toLowerCase()));
   const selectedEx = exercises.find(e => e.id === parseInt(exerciseId));
@@ -743,7 +805,7 @@ function AddExerciseModal({ exercises, onSave, onClose }) {
           <input className="form-input" placeholder="Search…" value={search}
             onChange={e => setSearch(e.target.value)} style={{ marginBottom:6 }} />
           <select className="form-select" size="5" value={exerciseId}
-            onChange={e => setExerciseId(e.target.value)}>
+            onChange={e => pickExercise(e.target.value)}>
             <option value="">— select —</option>
             {filtered.map(ex => <option key={ex.id} value={ex.id}>{ex.name}</option>)}
           </select>
@@ -775,6 +837,9 @@ function AddExerciseModal({ exercises, onSave, onClose }) {
           </label>
         </div>
         {!addToRoutine && <div style={{ fontSize:11, color:'var(--text3)', marginBottom:8 }}>This session only.</div>}
+        {addToRoutine && mode && !isCardio && <div style={{ fontSize:11, color:'var(--text3)', marginBottom:8 }}>
+          Sets × reps are kept for {MODE_LABEL[mode]} workouts; the weight goes into My Stats.
+        </div>}
         <div className="modal-actions">
           <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
           <button className="btn btn-primary" onClick={() => {

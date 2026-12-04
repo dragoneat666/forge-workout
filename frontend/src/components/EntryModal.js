@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import BodyDiagram, { MUSCLE_GROUPS } from './BodyDiagram';
-import { DEFAULT_SETTINGS, ROUNDING_LABEL, TRAINING_TYPES, deriveWeights, liftSettings, maxFrom, pctFor, roundTraining } from '../trainingWeights';
+import { DEFAULT_MODES, DEFAULT_SETTINGS, MODE_LABEL, MODE_ORDER, ROUNDING_LABEL, deriveWeights, liftSettings, maxFrom, pctFor } from '../trainingWeights';
 
 function loadSavedMuscles() {
   try {
@@ -13,10 +13,13 @@ function loadSavedMuscles() {
 export default function EntryModal({ title, exercises, initial, onSave, onClose }) {
   const [exerciseId,      setExerciseId]      = useState(initial?.exercise_id || '');
   const [search,          setSearch]          = useState('');
-  // Strength fields
-  const [weight,          setWeight]          = useState(initial?.weight ?? 0);
-  const [sets,            setSets]            = useState(initial?.sets ?? 3);
-  const [reps,            setReps]            = useState(initial?.reps ?? 10);
+  // Lift fields. Weights live in My Stats; sets × reps per training type are the
+  // exercise's own (when set) or the defaults from Settings.
+  // weightEdit: { field: 'endurance'|'strength', value } once a weight is typed in
+  const [weightEdit,      setWeightEdit]      = useState(null);
+  // Typed sets/reps per field ({ endurance_sets: '5', ... }); untouched fields show the
+  // exercise's own number or the default
+  const [counts,          setCounts]          = useState({});
   const [increaseType,    setIncreaseType]    = useState(initial?.weight_increase_type ?? 'flat');
   const [increaseVal,     setIncreaseVal]     = useState(initial?.weight_increase_value ?? 10);
   // Cardio fields
@@ -67,40 +70,40 @@ export default function EntryModal({ title, exercises, initial, onSave, onClose 
   const selectedEx = exercises.find(e => e.id === parseInt(exerciseId));
   const isCardio = selectedEx?.exercise_type === 'cardio';
 
-  // Training type links this entry's weight to the lift's weights in My Stats.
-  // New entries default to Strength; older entries start unset until one is picked.
-  const [trainingType, setTrainingType] = useState(initial ? (initial.training_type || '') : 'strength');
-  const [savedWeights, setSavedWeights] = useState(null); // { endurance_pct, strength_pct, round_to, lifts }
+  // Weights come from My Stats: { endurance_pct, strength_pct, round_to, modes, lifts }
+  const [savedWeights, setSavedWeights] = useState(null);
   useEffect(() => {
     fetch('/api/training-weights').then(r => r.json()).then(setSavedWeights)
-      .catch(() => setSavedWeights({ ...DEFAULT_SETTINGS, lifts:{} }));
+      .catch(() => setSavedWeights({ ...DEFAULT_SETTINGS, modes: DEFAULT_MODES, lifts:{} }));
   }, []);
 
-  const settings     = liftSettings(savedWeights, selectedEx?.id);
-  const saved        = savedWeights && selectedEx ? deriveWeights(savedWeights.lifts[selectedEx.id]?.max_weight, settings) : null;
-  const pulledWeight = saved && trainingType ? saved[trainingType] : 0;
-  const trainingLabel = TRAINING_TYPES.find(t => t.key === trainingType)?.label.split(' ')[0];
-
-  // Auto-pull the saved training weight whenever the lift or training type changes
-  useEffect(() => {
-    if (pulledWeight > 0) setWeight(pulledWeight);
-  }, [savedWeights, exerciseId, trainingType]); // eslint-disable-line
-
-  const enteredWeight = parseFloat(weight) || 0;
-  const roundedWeight = trainingType && enteredWeight > 0 ? roundTraining(trainingType, enteredWeight, settings) : 0;
-  const updatesMyStats = !!trainingType && enteredWeight > 0 && roundedWeight !== pulledWeight;
-  const newWeights = updatesMyStats ? deriveWeights(maxFrom(trainingType, enteredWeight, settings), settings) : null;
-  // Weight this entry had before it was linked, so it isn't silently lost
+  const settings = liftSettings(savedWeights, selectedEx?.id);
+  const modes    = savedWeights?.modes || DEFAULT_MODES;
+  const saved    = savedWeights && selectedEx ? deriveWeights(savedWeights.lifts[selectedEx.id]?.max_weight, settings) : null;
+  // A typed weight sets the lift's Max, and the other type's weight follows from it
+  const enteredWeight = parseFloat(weightEdit?.value) || 0;
+  const typedWeights  = weightEdit && enteredWeight > 0
+    ? deriveWeights(maxFrom(weightEdit.field, enteredWeight, settings), settings) : null;
+  const roundedWeight = typedWeights ? typedWeights[weightEdit.field] : 0;
+  const updatesMyStats = !!typedWeights && roundedWeight !== (saved?.[weightEdit.field] || 0);
+  const shownWeight = mode => weightEdit?.field === mode ? weightEdit.value
+    : typedWeights ? typedWeights[mode] : (saved?.[mode] || '');
+  // The weight this exercise used before workouts picked Endurance or Strength
   const legacyWeight = initial && !initial.training_type ? (parseFloat(initial.weight) || 0) : 0;
+
+  const countShown = (mode, f) => counts[`${mode}_${f}`] ?? initial?.[`${mode}_${f}`] ?? modes[mode][f];
+  const countValue = (mode, f) => parseInt(countShown(mode, f)) || modes[mode][f];
+  const isCustom   = mode => ['sets', 'reps'].some(f => countValue(mode, f) !== modes[mode][f]);
+  const setCount   = (mode, f, v) => setCounts(prev => ({ ...prev, [`${mode}_${f}`]: v }));
+  const resetCounts = mode => setCounts(prev => ({ ...prev, [`${mode}_sets`]: String(modes[mode].sets), [`${mode}_reps`]: String(modes[mode].reps) }));
 
   // When exercise changes, flip defaults
   const handleExerciseChange = (id) => {
     setExerciseId(id);
+    setWeightEdit(null);
     const ex = exercises.find(e => e.id === parseInt(id));
     if (ex?.exercise_type === 'cardio') {
       setDistance(''); setDuration(''); setTargetSpeed('');
-    } else {
-      setWeight(initial?.weight ?? 0); setSets(initial?.sets ?? 3); setReps(initial?.reps ?? 10);
     }
   };
 
@@ -108,15 +111,24 @@ export default function EntryModal({ title, exercises, initial, onSave, onClose 
     if (!exerciseId) return alert('Please select an exercise');
     if (isCardio) {
       if (!distance && !duration) return alert('Enter at least a distance or duration for cardio exercises');
-    } else if (!trainingType) {
-      return alert('Choose Strength Training or Endurance Training for this lift');
     }
+    // Sets × reps that match the default are sent as '' so the exercise keeps following Settings
+    const countFields = {};
+    MODE_ORDER.forEach(m => ['sets', 'reps'].forEach(f => {
+      const v = countValue(m, f);
+      countFields[`${m}_${f}`] = v !== modes[m][f] ? v : '';
+    }));
+    // A typed weight goes as typed: the server works the Max out from it, the same
+    // as the preview above. Otherwise the exercise keeps its own weight, which only
+    // matters for a lift with no Max in My Stats.
     onSave({
       exercise_id:          parseInt(exerciseId),
       exercise_type:        selectedEx?.exercise_type || 'strength',
-      weight:               parseFloat(weight) || 0,
-      sets:                 parseInt(sets) || 1,
-      reps:                 parseInt(reps) || 1,
+      weight:               typedWeights ? enteredWeight : (parseFloat(initial?.weight) || 0),
+      weight_type:          !isCardio && typedWeights ? weightEdit.field : '',
+      ...(isCardio ? {} : countFields),
+      sets:                 isCardio ? (initial?.sets ?? 3) : countValue('strength', 'sets'),
+      reps:                 isCardio ? (initial?.reps ?? 10) : countValue('strength', 'reps'),
       distance:             parseFloat(distance) || 0,
       distance_unit:        distUnit,
       duration_minutes:     parseFloat(duration) || 0,
@@ -128,7 +140,6 @@ export default function EntryModal({ title, exercises, initial, onSave, onClose 
       last_set_bump_value: parseFloat(lastSetBumpVal) || 10,
       cardio_mode:   cardioMode,
       cardio_stages: showStages ? cardioStages : [],
-      training_type: isCardio ? '' : trainingType,
     });
   };
 
@@ -309,63 +320,66 @@ export default function EntryModal({ title, exercises, initial, onSave, onClose 
         {!isCardio && selectedEx && (
           <>
             <div className="form-group">
-              <label className="form-label">Training Type</label>
-              <select className="form-select" value={trainingType} onChange={e=>setTrainingType(e.target.value)}>
-                {!trainingType && <option value="" disabled>— Select training type —</option>}
-                {TRAINING_TYPES.map(t => (
-                  <option key={t.key} value={t.key}>{t.label} ({pctFor(t.key, settings)}% of Max)</option>
+              <label className="form-label">Endurance &amp; Strength</label>
+              <div className="plan-grid">
+                <span />
+                <span className="plan-grid-head">Weight (lbs)</span>
+                <span className="plan-grid-head">Sets</span>
+                <span className="plan-grid-head">Reps</span>
+                {MODE_ORDER.map(m => (
+                  <React.Fragment key={m}>
+                    <span className={`plan-grid-mode ${m}`}>{MODE_LABEL[m]}<small>{pctFor(m, settings)}% of Max</small></span>
+                    <input className="form-input" type="number" min="0" step={settings.round_to}
+                      aria-label={`${MODE_LABEL[m]} weight`} placeholder="—"
+                      value={shownWeight(m)} onChange={e => setWeightEdit({ field: m, value: e.target.value })} />
+                    {['sets', 'reps'].map(f => (
+                      <input key={f} className="form-input" type="number" min="1" max={f === 'sets' ? 20 : 200}
+                        aria-label={`${MODE_LABEL[m]} ${f}`} placeholder={String(modes[m][f])}
+                        value={countShown(m, f)}
+                        onChange={e => setCount(m, f, e.target.value)} />
+                    ))}
+                    {isCustom(m) && (
+                      <div className="plan-reset">
+                        Own sets × reps for {MODE_LABEL[m]} (default {modes[m].sets} × {modes[m].reps}).{' '}
+                        <button className="link-btn" onClick={() => resetCounts(m)}>Use default</button>
+                      </div>
+                    )}
+                  </React.Fragment>
                 ))}
-              </select>
-            </div>
-
-            <div className="form-row">
-              <div className="form-group">
-                <label className="form-label">Weight (lbs)</label>
-                <input className="form-input" type="number" min="0" step={trainingType ? settings.round_to : 0.25}
-                  value={weight} onChange={e=>setWeight(e.target.value)} />
               </div>
-              <div className="form-group">
-                <label className="form-label">Sets</label>
-                <input className="form-input" type="number" min="1"
-                  value={sets} onChange={e=>setSets(e.target.value)} />
-              </div>
-              <div className="form-group">
-                <label className="form-label">Reps</label>
-                <input className="form-input" type="number" min="1"
-                  value={reps} onChange={e=>setReps(e.target.value)} />
+              <div style={{ fontSize:11, color:'var(--text3)', marginTop:6 }}>
+                Each workout asks Endurance or Strength when it starts. Sets × reps start at the defaults from Settings.
               </div>
             </div>
 
             {savedWeights && (
               <div className="training-note">
-                {!trainingType ? (
-                  <>Pick a training type to link this weight to <strong>My Stats</strong>.</>
-                ) : updatesMyStats ? (
+                {updatesMyStats ? (
                   <>
                     {saved.max > 0
                       ? <>Saving updates <strong>{selectedEx.name}</strong> in My Stats (Max was {saved.max} lbs):</>
-                      : <>No {trainingLabel} weight saved for <strong>{selectedEx.name}</strong> yet — saving sets My Stats to:</>}
+                      : <>No weights saved for <strong>{selectedEx.name}</strong> yet — saving sets My Stats to:</>}
                     <div className="training-note-weights">
-                      <span>Endurance <strong>{newWeights.endurance}</strong></span>
-                      <span>Strength <strong>{newWeights.strength}</strong></span>
-                      <span>Max <strong>{newWeights.max}</strong> lbs</span>
+                      <span>Endurance <strong>{typedWeights.endurance}</strong></span>
+                      <span>Strength <strong>{typedWeights.strength}</strong></span>
+                      <span>Max <strong>{typedWeights.max}</strong> lbs</span>
                     </div>
-                    {saved.max > 0 && <div className="training-note-sub">Other workouts linked to this lift update too.</div>}
+                    {saved.max > 0 && <div className="training-note-sub">Every workout with this lift uses the new weights.</div>}
                   </>
-                ) : pulledWeight > 0 ? (
-                  <>✓ Pulled from My Stats — {trainingLabel} is {pctFor(trainingType, settings)}% of your <strong>{saved.max} lbs</strong> Max.</>
+                ) : saved?.max > 0 ? (
+                  <>✓ Weights from My Stats — Endurance {pctFor('endurance', settings)}% and Strength {pctFor('strength', settings)}% of your <strong>{saved.max} lbs</strong> Max. Change either one to update My Stats.</>
                 ) : (
-                  <>No {trainingLabel} weight saved for <strong>{selectedEx.name}</strong> yet — enter one and it will be saved to My Stats.</>
+                  <>No weights saved for <strong>{selectedEx.name}</strong> yet — enter the Endurance or Strength weight and the other is worked out from it.</>
                 )}
-                {trainingType && roundedWeight > 0 && roundedWeight !== enteredWeight && (
+                {typedWeights && roundedWeight !== enteredWeight && (
                   <div className="training-note-sub">
-                    Saves as <strong>{roundedWeight} lbs</strong> — {trainingLabel} {ROUNDING_LABEL[trainingType]} to the nearest {settings.round_to} lbs.
+                    Saves as <strong>{roundedWeight} lbs</strong> — {MODE_LABEL[weightEdit.field]} {ROUNDING_LABEL[weightEdit.field]} to the nearest {settings.round_to} lbs.
                   </div>
                 )}
-                {trainingType && pulledWeight > 0 && legacyWeight > 0 && legacyWeight !== enteredWeight && (
+                {legacyWeight > 0 && !weightEdit && saved?.strength !== legacyWeight && (
                   <div className="training-note-sub">
-                    This entry was {legacyWeight} lbs before linking.{' '}
-                    <button className="link-btn" onClick={()=>setWeight(legacyWeight)}>Use {legacyWeight} lbs</button>
+                    This exercise was {legacyWeight} lbs here before.{' '}
+                    <button className="link-btn" onClick={() => setWeightEdit({ field: 'strength', value: legacyWeight })}>Use {legacyWeight} lbs as Strength</button>
                   </div>
                 )}
               </div>
@@ -421,12 +435,13 @@ export default function EntryModal({ title, exercises, initial, onSave, onClose 
                 </div>
               </div>
               <div style={{ fontSize:12, color:'var(--text3)' }}>
-                Last set: <strong style={{color:'var(--accent)'}}>
-                  {lastSetBumpType==='flat'
-                    ? `${parseFloat(weight||0) + parseFloat(lastSetBumpVal||0)} lbs`
-                    : `${Math.round(parseFloat(weight||0) * (1 + parseFloat(lastSetBumpVal||0)/100) * 4)/4} lbs`
-                  }
-                </strong>
+                Last set: {MODE_ORDER.map((m, i) => {
+                  const base = parseFloat(shownWeight(m)) || 0;
+                  const last = lastSetBumpType==='flat'
+                    ? base + (parseFloat(lastSetBumpVal) || 0)
+                    : Math.round(base * (1 + (parseFloat(lastSetBumpVal) || 0)/100) * 4)/4;
+                  return <span key={m}>{i > 0 && ' · '}{MODE_LABEL[m]} <strong style={{color:'var(--accent)'}}>{last} lbs</strong></span>;
+                })}
                 {' '}(+{lastSetBumpVal}{lastSetBumpType==='percent'?'%':' lbs'} on the final set)
               </div>
             </>

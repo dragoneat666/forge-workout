@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import BodyDiagram, { MUSCLE_GROUPS } from './BodyDiagram';
 import EntryModal from './EntryModal';
 import ActiveWorkout from './ActiveWorkout';
+import WorkoutModePicker from './WorkoutModePicker';
+import { MODE_LABEL, MODE_ORDER, hasLifts } from '../trainingWeights';
 
 export default function DayDetail({ day, exercises, onBack, onReload, api }) {
   const [showAdd,       setShowAdd]       = useState(false);
@@ -12,6 +14,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
   const [activeSession, setActiveSession] = useState(null);
   const [expandedEntry, setExpandedEntry] = useState(null);
   const [loadingSess,   setLoadingSess]   = useState(true);
+  const [pickMode,      setPickMode]      = useState(false);
 
   const entries = day.entries || [];
 
@@ -68,7 +71,14 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
         return;
       }
     }
-    const session = await api.post(`/days/${day.id}/sessions`, {});
+    // Workouts with lifts ask Endurance or Strength first; cardio-only ones just start
+    if (hasLifts(entries)) setPickMode(true);
+    else await startSession('');
+  };
+
+  const startSession = async (trainingType) => {
+    const session = await api.post(`/days/${day.id}/sessions`, { training_type: trainingType });
+    setPickMode(false);
     setActiveSession(session);
   };
 
@@ -146,20 +156,26 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
                       <div style={{ flex:1, minWidth:0 }}>
                         <div style={{ display:'flex', alignItems:'center', gap:8 }}>
                           <div className="entry-name">{entry.exercise_name}</div>
-                          <span className={`tag ${isCardio?'tag-secondary':'tag-primary'}`} style={{ fontSize:10 }}>
-                            {isCardio?'Cardio':'Strength'}
-                          </span>
+                          {/* Lifts show their Endurance/Strength plans below, so only cardio needs a tag */}
+                          {isCardio && <span className="tag tag-secondary" style={{ fontSize:10 }}>Cardio</span>}
                         </div>
                         <div className="entry-stats">
                           {isCardio ? (<>
                             {entry.distance>0 && <span className="entry-stat"><strong>{entry.distance}</strong> {entry.distance_unit}</span>}
                             {entry.duration_minutes>0 && <span className="entry-stat"><strong>{entry.duration_minutes}</strong> min</span>}
                           </>) : (<>
-                            <span className="entry-stat"><strong>{entry.weight}</strong> lbs</span>
-                            <span className="entry-stat"><strong>{entry.sets}</strong> sets × <strong>{entry.reps}</strong> reps</span>
-                            {entry.training_type
-                              ? <span className={`training-badge ${entry.training_type}`}>{entry.training_type==='endurance'?'Endurance':'Strength'} Training</span>
-                              : <span className="training-badge" title="Edit this exercise to pick Strength or Endurance Training">No training type</span>}
+                            {entry.plans && <div className="mode-plans">
+                              {MODE_ORDER.map(m => {
+                                const p = entry.plans[m];
+                                return (
+                                  <span key={m} className={`mode-plan ${m}`} title={p.custom ? 'This exercise has its own sets × reps' : 'Sets × reps from Settings'}>
+                                    <span className="mode-plan-label">{MODE_LABEL[m]}</span>
+                                    <strong>{p.weight}</strong> lbs · <strong>{p.sets}</strong>×<strong>{p.reps}</strong>
+                                    {p.custom && <span className="mode-plan-custom">✎</span>}
+                                  </span>
+                                );
+                              })}
+                            </div>}
                             <span className="increase-badge">+{entry.weight_increase_value}{entry.weight_increase_type==='percent'?'%':' lbs'} next</span>
                             {!!(entry.last_set_bump===1||entry.last_set_bump===true) && (
                               <span className="increase-badge" style={{ color:'var(--accent)', background:'#e8ff0015', borderColor:'#e8ff0040' }}>
@@ -247,6 +263,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
                           Session {s.session_number} ({formatDate(s.started_at)})
                         </div>
                         <div style={{ fontSize:12, color:'var(--text3)', marginTop:2 }}>
+                          {s.training_type && <span className={`training-badge ${s.training_type}`} style={{ marginRight:6 }}>{MODE_LABEL[s.training_type]}</span>}
                           {s.completed_at ? `Completed · ${formatDuration(s.duration_seconds)}` : '⚡ In progress'}
                           {s.notes ? <span style={{ marginLeft:6, color:'var(--accent)', fontStyle:'italic' }}>· {s.notes}</span> : null}
                         </div>
@@ -289,6 +306,11 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
           </div>
         </div>
       </div>
+
+      {pickMode && (
+        <WorkoutModePicker title={day.name} entries={entries} lastType={day.last_training_type}
+          api={api} onPick={startSession} onClose={() => setPickMode(false)} />
+      )}
 
       {showAdd   && <EntryModal title="Add Exercise"  exercises={exercises} onSave={handleAdd}  onClose={() => setShowAdd(false)} />}
       {editEntry && <EntryModal title="Edit Exercise" exercises={exercises} initial={editEntry} onSave={handleEdit} onClose={() => setEditEntry(null)} />}

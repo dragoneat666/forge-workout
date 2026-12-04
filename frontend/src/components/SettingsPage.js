@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ExerciseConflictModal, EquipmentConflictModal } from './ImportConflictModal';
-import { ROUND_OPTIONS } from '../trainingWeights';
+import { DEFAULT_MODES, MODE_LABEL, MODE_ORDER, ROUND_OPTIONS } from '../trainingWeights';
 
-// Global percentages of Max and rounding used for Endurance and Strength training weights
+// Global percentages of Max and rounding used for Endurance and Strength training weights,
+// and the sets × reps each type uses unless an exercise has its own
 function TrainingWeightSettings({ api }) {
   const [pcts,   setPcts]   = useState(null);
+  const [counts, setCounts] = useState(null); // { endurance_sets, endurance_reps, strength_sets, strength_reps }
   const [roundTo, setRoundTo] = useState(5);
   const [roundOptions, setRoundOptions] = useState(ROUND_OPTIONS);
   const [customCount, setCustomCount] = useState(0);
@@ -14,6 +16,8 @@ function TrainingWeightSettings({ api }) {
   useEffect(() => {
     api.get('/training-weights').then(t => {
       setPcts({ endurance_pct: t.endurance_pct, strength_pct: t.strength_pct });
+      const modes = t.modes || DEFAULT_MODES;
+      setCounts(Object.fromEntries(MODE_ORDER.flatMap(m => ['sets', 'reps'].map(f => [`${m}_${f}`, modes[m][f]]))));
       setRoundTo(t.round_to);
       if (t.round_options) setRoundOptions(t.round_options);
       setCustomCount(Object.values(t.lifts || {}).filter(l => l.custom_pcts || l.custom_rounding).length);
@@ -22,23 +26,25 @@ function TrainingWeightSettings({ api }) {
 
   const save = async () => {
     setSaving(true); setMsg(null);
-    const r = await api.put('/settings', { endurance_pct: pcts.endurance_pct, strength_pct: pcts.strength_pct, round_to: roundTo });
+    const r = await api.put('/settings', { endurance_pct: pcts.endurance_pct, strength_pct: pcts.strength_pct, round_to: roundTo, ...counts });
     setSaving(false);
-    setMsg(r.error ? { ok:false, text: r.error } : { ok:true, text:'✓ Saved. Linked workout weights were recalculated (lifts with their own settings unchanged).' });
+    setMsg(r.error ? { ok:false, text: r.error } : { ok:true, text:'✓ Saved. Workout weights were recalculated (lifts with their own settings unchanged).' });
   };
 
-  if (!pcts) return null;
+  if (!pcts || !counts) return null;
   return (
     <div className="card" style={{ marginBottom:20 }}>
       <div style={{ fontFamily:"'Barlow Condensed',sans-serif", fontWeight:800, fontSize:18,
         textTransform:'uppercase', letterSpacing:1, color:'var(--accent)', marginBottom:6 }}>
-        Training Weights — Global
+        Endurance &amp; Strength — Global
       </div>
       <div style={{ fontSize:13, color:'var(--text3)', marginBottom:14, lineHeight:1.6 }}>
         Global Endurance and Strength percentages of each lift's Max (Max is always 100%), and the increment weights
         round to: Endurance and Max round down, Strength rounds up.
         {' '}Lifts given their own percentages or rounding in My Stats keep them and aren't affected
         {customCount > 0 && <> ({customCount} lift{customCount !== 1 ? 's' : ''} currently)</>}.
+        {' '}Starting a workout asks which one you're doing; the sets × reps below apply to every exercise
+        that hasn't been given its own.
       </div>
       <div style={{ display:'flex', gap:16, flexWrap:'wrap', alignItems:'flex-end' }}>
         {[['endurance_pct','Endurance % of Max'], ['strength_pct','Strength % of Max']].map(([key, label]) => (
@@ -54,6 +60,15 @@ function TrainingWeightSettings({ api }) {
             {roundOptions.map(r => <option key={r} value={String(r)}>Nearest {r} lbs</option>)}
           </select>
         </div>
+      </div>
+      <div style={{ display:'flex', gap:16, flexWrap:'wrap', alignItems:'flex-end', marginTop:14 }}>
+        {MODE_ORDER.flatMap(m => ['sets', 'reps'].map(f => (
+          <div key={`${m}_${f}`} className="form-group" style={{ flex:1, minWidth:110, margin:0 }}>
+            <label className="form-label">{MODE_LABEL[m]} {f === 'sets' ? 'Sets' : 'Reps'}</label>
+            <input type="number" className="form-input" min="1" max={f === 'sets' ? 20 : 200} step="1" value={counts[`${m}_${f}`]}
+              onChange={e => setCounts(c => ({ ...c, [`${m}_${f}`]: e.target.value }))} />
+          </div>
+        )))}
         <button className="btn btn-primary" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
       </div>
       {msg && <div style={{ fontSize:12, marginTop:10, color: msg.ok ? 'var(--green)' : '#ff6b6b' }}>{msg.text}</div>}

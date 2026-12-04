@@ -218,6 +218,13 @@ safeAlter('exercise_maxes', 'endurance_pct', 'REAL DEFAULT NULL');
 safeAlter('exercise_maxes', 'strength_pct', 'REAL DEFAULT NULL');
 // Per-lift rounding increment (2.5 or 5 lbs); NULL = follow the global setting
 safeAlter('exercise_maxes', 'round_to', 'REAL DEFAULT NULL');
+// Sets × reps an exercise uses in each training type; NULL = the default from Settings
+['endurance_sets', 'endurance_reps', 'strength_sets', 'strength_reps']
+  .forEach(col => safeAlter('workout_entries', col, 'INTEGER DEFAULT NULL'));
+// Endurance or Strength, picked when the workout starts ('' = sessions from before that)
+safeAlter('workout_sessions', 'training_type', "TEXT DEFAULT ''");
+safeAlter('routine_sessions', 'training_type', "TEXT DEFAULT ''");
+safeAlter('workout_logs', 'training_type', "TEXT DEFAULT ''");
 
 // ── App settings table ────────────────────────────────────────────────────────
 db.exec(`
@@ -320,10 +327,64 @@ function applyTrainingWeight(exerciseId, trainingType, weight) {
 }
 const cleanTrainingType = (tt, exerciseType) =>
   exerciseType !== 'cardio' && TRAINING_TYPES.includes(tt) ? tt : '';
+const cleanMode = tt => TRAINING_TYPES.includes(tt) ? tt : '';
+
+// ── Workout modes ─────────────────────────────────────────────────────────────
+// A workout is started as Endurance or Strength. Every lift then uses that type's
+// training weight from My Stats and that type's sets × reps: the exercise's own
+// numbers when it has them, otherwise the defaults from Settings.
+const MODE_DEFAULTS = { endurance: { sets: 4, reps: 16 }, strength: { sets: 3, reps: 12 } };
+const COUNT_LIMITS = { sets: 20, reps: 200 };
+const validCount = (v, field) => { const n = Number(v); return Number.isInteger(n) && n >= 1 && n <= COUNT_LIMITS[field]; };
+function getModeDefaults() {
+  const out = {};
+  TRAINING_TYPES.forEach(t => {
+    out[t] = {};
+    ['sets', 'reps'].forEach(f => {
+      const v = getSetting(`${t}_${f}`, '');
+      out[t][f] = validCount(v, f) ? Number(v) : MODE_DEFAULTS[t][f];
+    });
+  });
+  return out;
+}
+const isCardioEntry = e => e.exercise_type === 'cardio' || e.ex_type === 'cardio';
+// What an exercise asks for in each training type. The weight comes from My Stats;
+// a lift with no Max yet falls back to the exercise's own weight.
+// lift: its exercise_maxes row (null = none); left out, it is looked up.
+function entryPlans(entry, defaults = getModeDefaults(), lift) {
+  if (isCardioEntry(entry)) return null;
+  const row = lift !== undefined ? lift
+    : db.prepare('SELECT * FROM exercise_maxes WHERE exercise_id=?').get(entry.exercise_id);
+  const cfg = liftSettings(row), max = row?.max_weight || 0;
+  const plans = {};
+  TRAINING_TYPES.forEach(t => {
+    const sets = entry[`${t}_sets`], reps = entry[`${t}_reps`];
+    plans[t] = {
+      weight: max > 0 ? trainingWeight(max, t, cfg) : (entry.weight || 0),
+      sets: sets || defaults[t].sets,
+      reps: reps || defaults[t].reps,
+      custom: !!(sets || reps),
+    };
+  });
+  return plans;
+}
+// Sets × reps sent for an exercise ({ endurance_sets, ... }). A number that matches
+// the default is stored as NULL, so the exercise keeps following Settings.
+function modeOverrides(body, existing = {}, defaults = getModeDefaults()) {
+  const out = {};
+  TRAINING_TYPES.forEach(t => ['sets', 'reps'].forEach(f => {
+    const key = `${t}_${f}`;
+    if (!(key in body)) { out[key] = existing[key] ?? null; return; }
+    const v = Number(body[key]);
+    out[key] = validCount(v, f) && v !== defaults[t][f] ? v : null;
+  }));
+  return out;
+}
 
 // Bump next session's weight for each completed, non-cardio entry. Linked entries
 // raise the lift's Max instead (highest implied Max wins), re-syncing every linked entry.
-function applyProgressiveOverload(sessionExercises) {
+// mode: the session's training type; older sessions ('') use each entry's own type.
+function applyProgressiveOverload(sessionExercises, mode = '') {
   const newMaxes = {};
   sessionExercises.filter(e => e.entry_id && e.completed).forEach(e => {
     const entry = db.prepare('SELECT * FROM workout_entries WHERE id=?').get(e.entry_id);
@@ -331,8 +392,9 @@ function applyProgressiveOverload(sessionExercises) {
     const newWeight = roundWeight(entry.weight_increase_type === 'percent'
       ? e.weight * (1 + entry.weight_increase_value / 100)
       : e.weight + entry.weight_increase_value);
-    if (TRAINING_TYPES.includes(entry.training_type)) {
-      const max = newWeight * 100 / getLiftSettings(entry.exercise_id)[entry.training_type];
+    const type = cleanMode(mode) || entry.training_type;
+    if (TRAINING_TYPES.includes(type)) {
+      const max = newWeight * 100 / getLiftSettings(entry.exercise_id)[type];
       newMaxes[entry.exercise_id] = Math.max(newMaxes[entry.exercise_id] || 0, max);
     } else {
       db.prepare('UPDATE workout_entries SET weight=? WHERE id=?').run(newWeight, entry.id);
@@ -343,6 +405,25 @@ function applyProgressiveOverload(sessionExercises) {
 
 // Bring linked entries in line with the current rounding/percentages on startup
 syncAllLinkedEntries();
+
+// One-time move to picking Endurance or Strength when a workout starts. Runs once
+// (marked in app_settings). Every exercise starts on the default sets × reps from
+// Settings (the old per-workout sets × reps aren't carried over). A lift that was
+// only in workouts with no training type gets a Max whose Strength weight is the
+// weight those workouts used, so starting one as Strength keeps today's weight.
+(function migrateToWorkoutModes() {
+  if (getSetting('workout_modes_migrated', '') === '1') return;
+  const entries = db.prepare(`SELECT we.*, e.exercise_type as ex_type FROM workout_entries we
+    JOIN exercises e ON e.id=we.exercise_id`).all().filter(e => !isCardioEntry(e));
+  db.transaction(() => {
+    const linked = new Set(entries.filter(e => cleanMode(e.training_type)).map(e => e.exercise_id));
+    const unlinkedWeights = {};
+    entries.filter(e => !linked.has(e.exercise_id) && e.weight > 0)
+      .forEach(e => { unlinkedWeights[e.exercise_id] = Math.max(unlinkedWeights[e.exercise_id] || 0, e.weight); });
+    Object.entries(unlinkedWeights).forEach(([id, w]) => applyTrainingWeight(Number(id), 'strength', w));
+    db.prepare("INSERT OR REPLACE INTO app_settings (key,value) VALUES ('workout_modes_migrated','1')").run();
+  })();
+})();
 
 // ── UUID migration ────────────────────────────────────────────────────────────
 // Assign fixed UUIDs to seeded exercises, random to custom ones
@@ -691,8 +772,13 @@ app.get('/api/days', (req, res) => {
     FROM workout_entries we JOIN exercises e ON e.id=we.exercise_id
     WHERE we.day_id=? ORDER BY we.sort_order ASC
   `);
+  const lastMode = db.prepare(`SELECT training_type FROM workout_sessions
+    WHERE day_id=? AND training_type IN ('endurance','strength') ORDER BY id DESC LIMIT 1`);
+  const lifts = Object.fromEntries(db.prepare('SELECT * FROM exercise_maxes').all().map(m => [m.exercise_id, m]));
+  const defaults = getModeDefaults();
   res.json(days.map(d => ({
     ...d,
+    last_training_type: lastMode.get(d.id)?.training_type || '',
     entries: getEntries.all(d.id).map(e => {
       const { sort_order, ...rest } = e;
       return {
@@ -700,6 +786,7 @@ app.get('/api/days', (req, res) => {
         primary_muscles:  JSON.parse(e.primary_muscles),
         secondary_muscles:JSON.parse(e.secondary_muscles),
         cardio_stages:    JSON.parse(e.cardio_stages||'[]'),
+        plans:            entryPlans(e, defaults, lifts[e.exercise_id] || null),
       };
     })
   })));
@@ -731,6 +818,18 @@ app.delete('/api/days/:id', (req, res) => {
 });
 
 // ── Workout Entries ───────────────────────────────────────────────────────────
+// weight_type ('endurance' | 'strength') says which training weight `weight` is:
+// it becomes that lift's weight in My Stats ('' = weight not changed). Older clients
+// send training_type instead. Sets × reps per training type come as endurance_sets /
+// endurance_reps / strength_sets / strength_reps (see modeOverrides).
+const entryWeightType = (body, exerciseType, fallback='') => 'weight_type' in body
+  ? cleanTrainingType(body.weight_type, exerciseType)
+  : cleanTrainingType(body.training_type ?? fallback, exerciseType);
+const entryResponse = id => {
+  const row = db.prepare(`SELECT we.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,e.exercise_type as ex_type,e.image_path,e.description as exercise_description
+    FROM workout_entries we JOIN exercises e ON e.id=we.exercise_id WHERE we.id=?`).get(id);
+  return { ...row, primary_muscles:JSON.parse(row.primary_muscles), secondary_muscles:JSON.parse(row.secondary_muscles), plans: entryPlans(row) };
+};
 app.post('/api/days/:dayId/entries', (req, res) => {
   const { exercise_id, exercise_type='strength', weight=0, sets=3, reps=10,
     distance=0, distance_unit='miles', duration_minutes=0, target_speed=0,
@@ -738,38 +837,41 @@ app.post('/api/days/:dayId/entries', (req, res) => {
     last_set_bump=0, last_set_bump_type='flat', last_set_bump_value=10,
     cardio_mode='treadmill', cardio_stages=[], training_type='' } = req.body;
   const trainingType = cleanTrainingType(training_type, exercise_type);
+  const counts = exercise_type === 'cardio' ? modeOverrides({}) : modeOverrides(req.body);
   const count = db.prepare('SELECT COUNT(*) as c FROM workout_entries WHERE day_id=?').get(req.params.dayId).c;
   const r = db.prepare(`INSERT INTO workout_entries
     (day_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,
-     weight_increase_type,weight_increase_value,last_set_bump,last_set_bump_type,last_set_bump_value,sort_order,cardio_mode,cardio_stages,training_type)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+     weight_increase_type,weight_increase_value,last_set_bump,last_set_bump_type,last_set_bump_value,sort_order,cardio_mode,cardio_stages,training_type,
+     endurance_sets,endurance_reps,strength_sets,strength_reps)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
     req.params.dayId, exercise_id, exercise_type, weight, sets, reps,
     distance, distance_unit, duration_minutes, target_speed,
     weight_increase_type, weight_increase_value, last_set_bump?1:0, last_set_bump_type, last_set_bump_value, count,
-    cardio_mode, JSON.stringify(cardio_stages), trainingType);
-  applyTrainingWeight(exercise_id, trainingType, parseFloat(weight) || 0);
-  const row = db.prepare(`SELECT we.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,e.exercise_type as ex_type,e.image_path,e.description as exercise_description
-    FROM workout_entries we JOIN exercises e ON e.id=we.exercise_id WHERE we.id=?`).get(r.lastInsertRowid);
-  res.json({ ...row, primary_muscles:JSON.parse(row.primary_muscles), secondary_muscles:JSON.parse(row.secondary_muscles) });
+    cardio_mode, JSON.stringify(cardio_stages), trainingType,
+    counts.endurance_sets, counts.endurance_reps, counts.strength_sets, counts.strength_reps);
+  applyTrainingWeight(exercise_id, entryWeightType(req.body, exercise_type), parseFloat(weight) || 0);
+  res.json(entryResponse(r.lastInsertRowid));
 });
 app.put('/api/entries/:id', (req, res) => {
   const { weight=0, sets=3, reps=10, distance=0, distance_unit='miles', duration_minutes=0, target_speed=0,
     weight_increase_type='flat', weight_increase_value=10,
     last_set_bump=0, last_set_bump_type='flat', last_set_bump_value=10,
-    cardio_mode='treadmill', cardio_stages=[], training_type='' } = req.body;
+    cardio_mode='treadmill', cardio_stages=[] } = req.body;
   const existing = db.prepare('SELECT * FROM workout_entries WHERE id=?').get(req.params.id);
   if (!existing) return res.status(404).json({ error:'Entry not found' });
-  const trainingType = cleanTrainingType(training_type, existing.exercise_type);
+  // Kept as it was unless sent: workouts pick Endurance or Strength when they start now
+  const trainingType = cleanTrainingType(req.body.training_type ?? existing.training_type, existing.exercise_type);
+  const counts = modeOverrides(req.body, existing);
   db.prepare(`UPDATE workout_entries SET weight=?,sets=?,reps=?,distance=?,distance_unit=?,
     duration_minutes=?,target_speed=?,weight_increase_type=?,weight_increase_value=?,
-    last_set_bump=?,last_set_bump_type=?,last_set_bump_value=?,cardio_mode=?,cardio_stages=?,training_type=? WHERE id=?`).run(
+    last_set_bump=?,last_set_bump_type=?,last_set_bump_value=?,cardio_mode=?,cardio_stages=?,training_type=?,
+    endurance_sets=?,endurance_reps=?,strength_sets=?,strength_reps=? WHERE id=?`).run(
     weight, sets, reps, distance, distance_unit, duration_minutes, target_speed,
     weight_increase_type, weight_increase_value, last_set_bump?1:0, last_set_bump_type, last_set_bump_value,
-    cardio_mode, JSON.stringify(cardio_stages), trainingType, req.params.id);
-  applyTrainingWeight(existing.exercise_id, trainingType, parseFloat(weight) || 0);
-  const row = db.prepare(`SELECT we.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,e.exercise_type as ex_type,e.image_path,e.description as exercise_description
-    FROM workout_entries we JOIN exercises e ON e.id=we.exercise_id WHERE we.id=?`).get(req.params.id);
-  res.json({ ...row, primary_muscles:JSON.parse(row.primary_muscles), secondary_muscles:JSON.parse(row.secondary_muscles) });
+    cardio_mode, JSON.stringify(cardio_stages), trainingType,
+    counts.endurance_sets, counts.endurance_reps, counts.strength_sets, counts.strength_reps, req.params.id);
+  applyTrainingWeight(existing.exercise_id, entryWeightType(req.body, existing.exercise_type, existing.training_type), parseFloat(weight) || 0);
+  res.json(entryResponse(req.params.id));
 });
 app.delete('/api/entries/:id', (req, res) => {
   db.prepare('DELETE FROM workout_entries WHERE id=?').run(req.params.id);
@@ -822,52 +924,53 @@ app.get('/api/days/:dayId/sessions', (req, res) => {
   })));
 });
 
-// Start a new session
-app.post('/api/days/:dayId/sessions', (req, res) => {
-  const dayId = req.params.dayId;
-  const lastSession = db.prepare('SELECT MAX(session_number) as max_num FROM workout_sessions WHERE day_id=?').get(dayId);
-  const sessionNum = (lastSession.max_num || 0) + 1;
-  const r = db.prepare('INSERT INTO workout_sessions (day_id, session_number) VALUES (?,?)').run(dayId, sessionNum);
-  const sessionId = r.lastInsertRowid;
-
-  // Copy current workout entries into session_exercises
-  const entries = db.prepare(`
-    SELECT we.*, e.name as exercise_name, e.primary_muscles, e.secondary_muscles, e.image_path, e.description as exercise_description
+// Copy a workout's exercises into a new session. With a training type each lift gets
+// that type's weight and sets × reps; without one (older clients) the exercise's own.
+function copyEntriesToSession(sessionId, dayId, mode) {
+  const entries = db.prepare(`SELECT we.*, e.exercise_type as ex_type
     FROM workout_entries we JOIN exercises e ON e.id=we.exercise_id
-    WHERE we.day_id=? ORDER BY we.sort_order ASC
-  `).all(dayId);
-
+    WHERE we.day_id=? ORDER BY we.sort_order ASC`).all(dayId);
+  const defaults = getModeDefaults();
   const insEx = db.prepare(`INSERT INTO session_exercises
     (session_id,exercise_id,entry_id,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,
      last_set_bump,last_set_bump_type,last_set_bump_value,completed,temporary)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)`);
-
-  entries.forEach(e => insEx.run(
-    sessionId, e.exercise_id, e.id, e.weight, e.sets, e.reps,
-    e.distance, e.distance_unit, e.duration_minutes, e.target_speed,
-    e.last_set_bump||0, e.last_set_bump_type||'flat', e.last_set_bump_value||10
-  ));
-
-  const session = db.prepare('SELECT * FROM workout_sessions WHERE id=?').get(sessionId);
-  // Join back to workout_entries to get cardio_mode and cardio_stages
-  const exRows = db.prepare(`SELECT se.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,
+  entries.forEach(e => {
+    const plan = mode ? entryPlans(e, defaults)?.[mode] : null;
+    insEx.run(sessionId, e.exercise_id, e.id,
+      plan ? plan.weight : e.weight, plan ? plan.sets : e.sets, plan ? plan.reps : e.reps,
+      e.distance, e.distance_unit||'miles', e.duration_minutes||0, e.target_speed||0,
+      e.last_set_bump||0, e.last_set_bump_type||'flat', e.last_set_bump_value||10);
+  });
+}
+// A session's exercises as the workout screens use them (cardio details come from the entry)
+function sessionExerciseRows(sessionId) {
+  return db.prepare(`SELECT se.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,
     e.image_path,e.description as exercise_description,e.exercise_type as ex_type,
     we.cardio_mode,we.cardio_stages
-    FROM session_exercises se 
+    FROM session_exercises se
     JOIN exercises e ON e.id=se.exercise_id
     LEFT JOIN workout_entries we ON we.id=se.entry_id
-    WHERE se.session_id=? ORDER BY se.id ASC`).all(sessionId);
+    WHERE se.session_id=? ORDER BY se.id ASC`).all(sessionId).map(e => ({
+    ...e,
+    exercise_type:    e.ex_type || 'strength',
+    primary_muscles:  JSON.parse(e.primary_muscles||'[]'),
+    secondary_muscles:JSON.parse(e.secondary_muscles||'[]'),
+    cardio_stages:    JSON.parse(e.cardio_stages||'[]'),
+  }));
+}
 
-  res.json({
-    ...session,
-    exercises: exRows.map(e => ({
-      ...e,
-      exercise_type:    e.ex_type || 'strength',
-      primary_muscles:  JSON.parse(e.primary_muscles||'[]'),
-      secondary_muscles:JSON.parse(e.secondary_muscles||'[]'),
-      cardio_stages:    JSON.parse(e.cardio_stages||'[]'),
-    }))
-  });
+// Start a new session: { training_type: 'endurance' | 'strength' }
+app.post('/api/days/:dayId/sessions', (req, res) => {
+  const dayId = req.params.dayId;
+  const mode = cleanMode(req.body?.training_type);
+  const lastSession = db.prepare('SELECT MAX(session_number) as max_num FROM workout_sessions WHERE day_id=?').get(dayId);
+  const sessionNum = (lastSession.max_num || 0) + 1;
+  const r = db.prepare('INSERT INTO workout_sessions (day_id, session_number, training_type) VALUES (?,?,?)').run(dayId, sessionNum, mode);
+  const sessionId = r.lastInsertRowid;
+  copyEntriesToSession(sessionId, dayId, mode);
+  const session = db.prepare('SELECT * FROM workout_sessions WHERE id=?').get(sessionId);
+  res.json({ ...session, exercises: sessionExerciseRows(sessionId) });
 });
 
 // Save workout progress (elapsed time + cardio stage positions)
@@ -886,10 +989,14 @@ app.post('/api/sessions/:id/temp-exercise', express.json(), (req, res) => {
   if (!session) return res.status(404).json({ error:'Session not found' });
   const ex = db.prepare('SELECT * FROM exercises WHERE id=?').get(exercise_id);
   if (!ex) return res.status(404).json({ error:'Exercise not found' });
+  // In an Endurance/Strength workout the lift starts at that type's weight and sets × reps
+  const mode = cleanMode(session.training_type);
+  const plan = mode ? entryPlans({ exercise_id: ex.id, exercise_type: ex.exercise_type, weight: 0 })?.[mode] : null;
   const r = db.prepare(`INSERT INTO session_exercises
     (session_id,exercise_id,entry_id,weight,sets,reps,distance,distance_unit,
      duration_minutes,target_speed,last_set_bump,last_set_bump_type,last_set_bump_value,completed,temporary,note)
-    VALUES (?,?,NULL,0,3,10,0,'miles',0,0,0,'flat',10,0,1,'(Added during session)')`).run(req.params.id, exercise_id);
+    VALUES (?,?,NULL,?,?,?,0,'miles',0,0,0,'flat',10,0,1,'(Added during session)')`)
+    .run(req.params.id, exercise_id, plan?.weight || 0, plan?.sets || 3, plan?.reps || 10);
   const newEx = db.prepare(`SELECT se.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,
     e.exercise_type as ex_type,e.image_path,e.description as exercise_description
     FROM session_exercises se JOIN exercises e ON e.id=se.exercise_id WHERE se.id=?`).get(r.lastInsertRowid);
@@ -968,17 +1075,17 @@ app.put('/api/sessions/:id/complete', (req, res) => {
 
   // Log each completed exercise
   exercises.filter(e => e.completed).forEach(e => {
-    db.prepare(`INSERT INTO workout_logs (day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+    db.prepare(`INSERT INTO workout_logs (day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,training_type)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       session.day_id, e.entry_id, e.exercise_id, 'strength',
-      e.weight, e.sets, e.reps, e.distance, e.distance_unit, e.duration_minutes, e.target_speed);
+      e.weight, e.sets, e.reps, e.distance, e.distance_unit, e.duration_minutes, e.target_speed, session.training_type || '');
   });
 
   // Apply progressive overload if requested
   if (apply_overload) {
     // Use per-entry overload map if provided, otherwise fall back to apply_overload bool
     const shouldApply = e => Object.keys(entry_overloads).length > 0 ? !!entry_overloads[String(e.entry_id)] : true;
-    applyProgressiveOverload(exercises.filter(shouldApply));
+    applyProgressiveOverload(exercises.filter(shouldApply), session.training_type);
   }
 
   res.json({ ok:true });
@@ -991,17 +1098,45 @@ app.put('/api/session-exercises/:id/complete', (req, res) => {
   res.json({ ok:true });
 });
 
+// The workout entry behind a session exercise, plus the session's training type
+function sessionEntry(sessionExerciseId) {
+  const se = db.prepare('SELECT * FROM session_exercises WHERE id=?').get(sessionExerciseId);
+  const entry = se?.entry_id && db.prepare('SELECT * FROM workout_entries WHERE id=?').get(se.entry_id);
+  const mode = se ? cleanMode(db.prepare('SELECT training_type FROM workout_sessions WHERE id=?').get(se.session_id)?.training_type) : '';
+  return { entry: entry || null, mode };
+}
+
 // Update weight for a session exercise
 app.put('/api/session-exercises/:id/weight', (req, res) => {
   const { weight, update_routine=false } = req.body;
   db.prepare('UPDATE session_exercises SET weight=? WHERE id=?').run(weight, req.params.id);
-  // Optionally update the routine entry weight
+  // Optionally use it in future sessions too: it becomes the lift's training weight
+  // for this workout's type (older sessions: the entry's own type)
   if (update_routine) {
-    const se = db.prepare('SELECT * FROM session_exercises WHERE id=?').get(req.params.id);
-    const entry = se?.entry_id && db.prepare('SELECT * FROM workout_entries WHERE id=?').get(se.entry_id);
+    const { entry, mode } = sessionEntry(req.params.id);
     if (entry) {
       db.prepare('UPDATE workout_entries SET weight=? WHERE id=?').run(weight, entry.id);
-      applyTrainingWeight(entry.exercise_id, entry.training_type, parseFloat(weight) || 0);
+      applyTrainingWeight(entry.exercise_id, mode || entry.training_type, parseFloat(weight) || 0);
+    }
+  }
+  res.json({ ok:true });
+});
+
+// Change sets × reps for a session exercise: { sets, reps, update_routine }. With
+// update_routine the workout uses them for this training type from now on.
+app.put('/api/session-exercises/:id/plan', (req, res) => {
+  const sets = Number(req.body.sets), reps = Number(req.body.reps);
+  if (!validCount(sets, 'sets') || !validCount(reps, 'reps'))
+    return res.status(400).json({ error:`Sets must be 1-${COUNT_LIMITS.sets} and reps 1-${COUNT_LIMITS.reps}` });
+  db.prepare('UPDATE session_exercises SET sets=?, reps=? WHERE id=?').run(sets, reps, req.params.id);
+  if (req.body.update_routine) {
+    const { entry, mode } = sessionEntry(req.params.id);
+    if (entry && mode) {
+      const counts = modeOverrides({ [`${mode}_sets`]: sets, [`${mode}_reps`]: reps }, entry);
+      db.prepare(`UPDATE workout_entries SET ${mode}_sets=?, ${mode}_reps=? WHERE id=?`)
+        .run(counts[`${mode}_sets`], counts[`${mode}_reps`], entry.id);
+    } else if (entry) {
+      db.prepare('UPDATE workout_entries SET sets=?, reps=? WHERE id=?').run(sets, reps, entry.id);
     }
   }
   res.json({ ok:true });
@@ -1023,8 +1158,16 @@ app.post('/api/sessions/:id/exercises', (req, res) => {
   if (add_to_routine && session) {
     const count = db.prepare('SELECT COUNT(*) as c FROM workout_entries WHERE day_id=?').get(session.day_id).c;
     const ex = db.prepare('SELECT * FROM exercises WHERE id=?').get(exercise_id);
-    db.prepare(`INSERT INTO workout_entries (day_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,weight_increase_type,weight_increase_value,sort_order)
-      VALUES (?,?,?,?,?,?,?,?,?,?,'flat',10,?)`).run(session.day_id, exercise_id, ex?.exercise_type||'strength', weight, sets, reps, distance, distance_unit, duration_minutes, target_speed, count);
+    const exType = ex?.exercise_type || 'strength';
+    // In an Endurance/Strength workout the sets × reps are that type's, and the
+    // weight becomes the lift's training weight for it in My Stats
+    const mode = exType === 'cardio' ? '' : cleanMode(session.training_type);
+    const counts = mode ? modeOverrides({ [`${mode}_sets`]: sets, [`${mode}_reps`]: reps }) : modeOverrides({});
+    db.prepare(`INSERT INTO workout_entries (day_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,weight_increase_type,weight_increase_value,sort_order,
+      endurance_sets,endurance_reps,strength_sets,strength_reps)
+      VALUES (?,?,?,?,?,?,?,?,?,?,'flat',10,?,?,?,?,?)`).run(session.day_id, exercise_id, exType, weight, sets, reps, distance, distance_unit, duration_minutes, target_speed, count,
+      counts.endurance_sets, counts.endurance_reps, counts.strength_sets, counts.strength_reps);
+    if (mode) applyTrainingWeight(exercise_id, mode, parseFloat(weight) || 0);
   }
 
   const row = db.prepare(`SELECT se.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,e.image_path,e.description as exercise_description
@@ -1055,13 +1198,18 @@ app.get('/api/stats/exercises', (req, res) => {
   const lifts = Object.fromEntries(db.prepare('SELECT * FROM exercise_maxes').all().map(m => [m.exercise_id, m]));
   const linkCounts = db.prepare(`SELECT exercise_id, training_type, COUNT(*) as c FROM workout_entries
     WHERE training_type IN ('strength','endurance') GROUP BY exercise_id, training_type`).all();
+  // Every workout with the lift takes its weights from here (Endurance or Strength
+  // is picked when the workout starts)
+  const workoutCounts = Object.fromEntries(db.prepare(`SELECT exercise_id, COUNT(DISTINCT day_id) as c
+    FROM workout_entries WHERE exercise_type!='cardio' GROUP BY exercise_id`).all().map(r => [r.exercise_id, r.c]));
   const global = getGlobalSettings();
 
   res.json(exercises.map(ex => {
     const linked = { strength:0, endurance:0 };
     linkCounts.filter(l => l.exercise_id === ex.id).forEach(l => { linked[l.training_type] = l.c; });
     const lift = lifts[ex.id], cfg = liftSettings(lift, global);
-    return { ...ex, ...trainingWeights(lift?.max_weight || 0, cfg), linked_entries: linked, ...settingsJson(cfg, lift) };
+    return { ...ex, ...trainingWeights(lift?.max_weight || 0, cfg), linked_entries: linked,
+      workout_count: workoutCounts[ex.id] || 0, ...settingsJson(cfg, lift) };
   }));
 });
 
@@ -1117,7 +1265,7 @@ app.get('/api/training-weights', (req, res) => {
     lifts[m.exercise_id] = { max_weight: m.max_weight || 0, ...settingsJson(liftSettings(m, global), m) };
   });
   res.json({ endurance_pct: global.endurance, strength_pct: global.strength, round_to: global.roundTo,
-    round_options: ROUND_OPTIONS, lifts });
+    round_options: ROUND_OPTIONS, modes: getModeDefaults(), count_limits: COUNT_LIMITS, lifts });
 });
 
 app.get('/api/stats/exercises/:id/history', (req, res) => {
@@ -1217,11 +1365,17 @@ app.get('/api/settings', (req, res) => {
 });
 
 app.put('/api/settings', (req, res) => {
-  const allowed = ['backup_schedule','backup_time','backup_retain_weeks','endurance_pct','strength_pct','round_to'];
+  // Default sets × reps for Endurance and Strength workouts
+  const countKeys = Object.fromEntries(TRAINING_TYPES.flatMap(t => ['sets','reps'].map(f => [`${t}_${f}`, f])));
+  const allowed = ['backup_schedule','backup_time','backup_retain_weeks','endurance_pct','strength_pct','round_to', ...Object.keys(countKeys)];
   const pctKeys = { endurance_pct:'Endurance %', strength_pct:'Strength %' };
   for (const [k, label] of Object.entries(pctKeys)) {
     if (k in req.body && !validPct(req.body[k]))
       return res.status(400).json({ error:`${label} must be between 1 and 100` });
+  }
+  for (const [k, f] of Object.entries(countKeys)) {
+    if (k in req.body && !validCount(req.body[k], f))
+      return res.status(400).json({ error:`${f === 'sets' ? 'Sets' : 'Reps'} must be a whole number from 1 to ${COUNT_LIMITS[f]}` });
   }
   if ('round_to' in req.body && !validRound(req.body.round_to))
     return res.status(400).json({ error:`Rounding must be one of: ${ROUND_OPTIONS.join(', ')} lbs` });
@@ -1623,19 +1777,20 @@ app.post('/api/backup/restore-json', express.json({ limit: '50mb' }), (req, res)
       }
       if (data.workout_days?.length) {
         const insD = db.prepare('INSERT OR REPLACE INTO workout_days (id,name,description,sort_order,created_at) VALUES (?,?,?,?,?)');
-        const insE = db.prepare('INSERT OR REPLACE INTO workout_entries (id,day_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,weight_increase_type,weight_increase_value,last_set_bump,last_set_bump_type,last_set_bump_value,sort_order,training_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+        const insE = db.prepare('INSERT OR REPLACE INTO workout_entries (id,day_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,weight_increase_type,weight_increase_value,last_set_bump,last_set_bump_type,last_set_bump_value,sort_order,training_type,endurance_sets,endurance_reps,strength_sets,strength_reps) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
         data.workout_days.forEach(day => {
           insD.run(day.id, day.name, day.description||'', day.sort_order||0, day.created_at);
-          (day.entries||[]).forEach(e => insE.run(e.id,e.day_id,e.exercise_id,e.exercise_type||'strength',e.weight||0,e.sets||3,e.reps||10,e.distance||0,e.distance_unit||'miles',e.duration_minutes||0,e.target_speed||0,e.weight_increase_type||'flat',e.weight_increase_value||2.5,e.last_set_bump||0,e.last_set_bump_type||'flat',e.last_set_bump_value||10,e.sort_order||0,e.training_type||''));
+          (day.entries||[]).forEach(e => insE.run(e.id,e.day_id,e.exercise_id,e.exercise_type||'strength',e.weight||0,e.sets||3,e.reps||10,e.distance||0,e.distance_unit||'miles',e.duration_minutes||0,e.target_speed||0,e.weight_increase_type||'flat',e.weight_increase_value||2.5,e.last_set_bump||0,e.last_set_bump_type||'flat',e.last_set_bump_value||10,e.sort_order||0,e.training_type||'',
+            e.endurance_sets ?? null, e.endurance_reps ?? null, e.strength_sets ?? null, e.strength_reps ?? null));
         });
       }
       if (data.workout_sessions?.length) {
-        const insS = db.prepare('INSERT OR REPLACE INTO workout_sessions (id,day_id,session_number,started_at,completed_at,duration_seconds,notes) VALUES (?,?,?,?,?,?,?)');
-        data.workout_sessions.forEach(s => insS.run(s.id,s.day_id,s.session_number,s.started_at,s.completed_at,s.duration_seconds||0,s.notes||''));
+        const insS = db.prepare('INSERT OR REPLACE INTO workout_sessions (id,day_id,session_number,started_at,completed_at,duration_seconds,notes,training_type) VALUES (?,?,?,?,?,?,?,?)');
+        data.workout_sessions.forEach(s => insS.run(s.id,s.day_id,s.session_number,s.started_at,s.completed_at,s.duration_seconds||0,s.notes||'',s.training_type||''));
       }
       if (data.workout_logs?.length) {
-        const ins = db.prepare('INSERT OR REPLACE INTO workout_logs (id,day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,completed_at,notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
-        data.workout_logs.forEach(l => ins.run(l.id,l.day_id,l.entry_id,l.exercise_id,l.exercise_type||'strength',l.weight||0,l.sets||0,l.reps||0,l.distance||0,l.distance_unit||'miles',l.duration_minutes||0,l.target_speed||0,l.completed_at,l.notes||''));
+        const ins = db.prepare('INSERT OR REPLACE INTO workout_logs (id,day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,completed_at,notes,training_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+        data.workout_logs.forEach(l => ins.run(l.id,l.day_id,l.entry_id,l.exercise_id,l.exercise_type||'strength',l.weight||0,l.sets||0,l.reps||0,l.distance||0,l.distance_unit||'miles',l.duration_minutes||0,l.target_speed||0,l.completed_at,l.notes||'',l.training_type||''));
       }
       if (data.exercise_maxes?.length) {
         const ins = db.prepare('INSERT OR REPLACE INTO exercise_maxes (exercise_id,max_weight,endurance_pct,strength_pct,round_to) VALUES (?,?,?,?,?)');
@@ -1695,9 +1850,15 @@ app.get('/api/routines', (req, res) => {
     ORDER BY id DESC LIMIT 1
   `);
 
+  const lastMode = db.prepare(`SELECT training_type FROM routine_sessions
+    WHERE routine_id=? AND training_type IN ('endurance','strength') ORDER BY id DESC LIMIT 1`);
+  const lifts = Object.fromEntries(db.prepare('SELECT * FROM exercise_maxes').all().map(m => [m.exercise_id, m]));
+  const defaults = getModeDefaults();
+
   res.json(routines.map(r => ({
     ...r,
     in_progress_session: getInProgress.get(r.id) || null,
+    last_training_type: lastMode.get(r.id)?.training_type || '',
     days: getDays.all(r.id).map(d => ({
       ...d,
       entries: getEntries.all(d.id).map(e => ({
@@ -1705,6 +1866,7 @@ app.get('/api/routines', (req, res) => {
         primary_muscles:   JSON.parse(e.primary_muscles||'[]'),
         secondary_muscles: JSON.parse(e.secondary_muscles||'[]'),
         cardio_stages:     JSON.parse(e.cardio_stages||'[]'),
+        plans:             entryPlans(e, defaults, lifts[e.exercise_id] || null),
       }))
     }))
   })));
@@ -1771,12 +1933,13 @@ app.put('/api/routines/:id/days/reorder', (req, res) => {
   res.json({ ok:true });
 });
 
-// Start a routine session
+// Start a routine session: { training_type: 'endurance' | 'strength' } for every workout in it
 app.post('/api/routines/:id/sessions', (req, res) => {
   const routineId = req.params.id;
+  const mode      = cleanMode(req.body?.training_type);
   const lastSess  = db.prepare('SELECT MAX(session_number) as max FROM routine_sessions WHERE routine_id=?').get(routineId);
   const sessNum   = (lastSess.max || 0) + 1;
-  const r         = db.prepare('INSERT INTO routine_sessions (routine_id,session_number) VALUES (?,?)').run(routineId, sessNum);
+  const r         = db.prepare('INSERT INTO routine_sessions (routine_id,session_number,training_type) VALUES (?,?,?)').run(routineId, sessNum, mode);
   const routine   = db.prepare('SELECT * FROM routines WHERE id=?').get(routineId);
   const days      = db.prepare('SELECT rd.*, wd.name as day_name FROM routine_days rd JOIN workout_days wd ON wd.id=rd.day_id WHERE rd.routine_id=? ORDER BY rd.sort_order ASC').all(routineId);
 
@@ -1785,37 +1948,18 @@ app.post('/api/routines/:id/sessions', (req, res) => {
   days.forEach(day => {
     const dayLastSess = db.prepare('SELECT MAX(session_number) as max FROM workout_sessions WHERE day_id=?').get(day.day_id);
     const dayNum      = (dayLastSess.max || 0) + 1;
-    const ds          = db.prepare('INSERT INTO workout_sessions (day_id,session_number,notes,routine_session_id) VALUES (?,?,?,?)').run(day.day_id, dayNum, `Part of routine: ${routine.name}`, r.lastInsertRowid);
+    const ds          = db.prepare('INSERT INTO workout_sessions (day_id,session_number,notes,routine_session_id,training_type) VALUES (?,?,?,?,?)').run(day.day_id, dayNum, `Part of routine: ${routine.name}`, r.lastInsertRowid, mode);
     const sessionId   = ds.lastInsertRowid;
-    // Copy entries into session exercises
-    const entries = db.prepare(`SELECT we.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,e.image_path,e.description as exercise_description
-      FROM workout_entries we JOIN exercises e ON e.id=we.exercise_id WHERE we.day_id=? ORDER BY we.sort_order ASC`).all(day.day_id);
-    const insEx = db.prepare(`INSERT INTO session_exercises (session_id,exercise_id,entry_id,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,last_set_bump,last_set_bump_type,last_set_bump_value,completed,temporary)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)`);
-    entries.forEach(e => insEx.run(sessionId,e.exercise_id,e.id,e.weight,e.sets,e.reps,e.distance,e.distance_unit||'miles',e.duration_minutes||0,e.target_speed||0,e.last_set_bump||0,e.last_set_bump_type||'flat',e.last_set_bump_value||10));
-    const exRows = db.prepare(`SELECT se.*,
-      e.name as exercise_name, e.primary_muscles, e.secondary_muscles,
-      e.image_path, e.description as exercise_description,
-      e.exercise_type as ex_type,
-      we.cardio_mode, we.cardio_stages
-      FROM session_exercises se
-      JOIN exercises e ON e.id=se.exercise_id
-      LEFT JOIN workout_entries we ON we.id=se.entry_id
-      WHERE se.session_id=? ORDER BY se.id ASC`).all(sessionId);
+    copyEntriesToSession(sessionId, day.day_id, mode);
     daySessions.push({
       session_id: sessionId, day_id: day.day_id, day_name: day.day_name,
       routine_day_id: day.id, sort_order: day.sort_order,
-      exercises: exRows.map(e => ({
-        ...e,
-        exercise_type:     e.ex_type || 'strength',
-        primary_muscles:   JSON.parse(e.primary_muscles||'[]'),
-        secondary_muscles: JSON.parse(e.secondary_muscles||'[]'),
-        cardio_stages:     JSON.parse(e.cardio_stages||'[]'),
-      }))
+      exercises: sessionExerciseRows(sessionId),
     });
   });
 
-  res.json({ routine_session_id: r.lastInsertRowid, session_number: sessNum, routine_name: routine.name, day_sessions: daySessions });
+  res.json({ routine_session_id: r.lastInsertRowid, session_number: sessNum, routine_name: routine.name,
+    training_type: mode, day_sessions: daySessions });
 });
 
 // Complete a routine session
@@ -1826,12 +1970,13 @@ app.put('/api/routine-sessions/:id/complete', (req, res) => {
   // Complete each day session and apply overload if requested
   day_overloads.forEach(({ session_id, apply_overload }) => {
     db.prepare('UPDATE workout_sessions SET completed_at=CURRENT_TIMESTAMP,duration_seconds=? WHERE id=?').run(duration_seconds, session_id);
+    const ws = db.prepare('SELECT day_id, training_type FROM workout_sessions WHERE id=?').get(session_id);
     const exercises = db.prepare('SELECT * FROM session_exercises WHERE session_id=?').all(session_id);
     exercises.filter(e => e.completed).forEach(e => {
-      db.prepare(`INSERT INTO workout_logs (day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed) VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(db.prepare('SELECT day_id FROM workout_sessions WHERE id=?').get(session_id)?.day_id, e.entry_id, e.exercise_id, 'strength', e.weight, e.sets, e.reps, e.distance||0, e.distance_unit||'miles', e.duration_minutes||0, e.target_speed||0);
+      db.prepare(`INSERT INTO workout_logs (day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,training_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(ws?.day_id, e.entry_id, e.exercise_id, 'strength', e.weight, e.sets, e.reps, e.distance||0, e.distance_unit||'miles', e.duration_minutes||0, e.target_speed||0, ws?.training_type || '');
     });
-    if (apply_overload) applyProgressiveOverload(exercises);
+    if (apply_overload) applyProgressiveOverload(exercises, ws?.training_type);
   });
   res.json({ ok:true });
 });
@@ -1880,6 +2025,7 @@ app.get('/api/routine-sessions/:id/resume', (req, res) => {
     routine_session_id: routineSession.id,
     session_number: routineSession.session_number,
     routine_name: routine.name,
+    training_type: routineSession.training_type || '',
     day_sessions: daySessions.map(ds => {
       const exRows = db.prepare(`
         SELECT se.*, e.name as exercise_name, e.primary_muscles, e.secondary_muscles,

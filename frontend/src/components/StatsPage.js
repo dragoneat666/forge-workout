@@ -48,7 +48,7 @@ export default function StatsPage({ api }) {
         {filtered.map((ex, i) => {
           const isExpanded = expanded === ex.id;
           const isCardio   = ex.exercise_type === 'cardio';
-          const linked     = (ex.linked_entries?.strength || 0) + (ex.linked_entries?.endurance || 0);
+          const linked     = ex.workout_count || 0;
 
           return (
             <div key={ex.id}>
@@ -66,7 +66,7 @@ export default function StatsPage({ api }) {
                     {ex.name}
                   </div>
                   <div style={{ fontSize:11, color:'var(--text3)', marginTop:2 }}>
-                    {isCardio ? 'Cardio' : linked ? `Linked to ${linked} workout${linked!==1?'s':''}` : 'Not linked to any workouts'}
+                    {isCardio ? 'Cardio' : linked ? `In ${linked} workout${linked!==1?'s':''}` : 'Not in any workouts'}
                     {!isCardio && ex.custom_pcts && <span style={{ color:'var(--accent)' }}> · Custom %</span>}
                     {!isCardio && ex.custom_rounding && <span style={{ color:'var(--accent)' }}> · Rounds to {ex.round_to} lbs</span>}
                   </div>
@@ -134,8 +134,7 @@ function TrainingWeightsEditor({ ex, globalSettings, api, onSaved }) {
     onSaved();
   };
 
-  const { strength=0, endurance=0 } = ex.linked_entries || {};
-  const linkedText = [strength && `${strength} Strength`, endurance && `${endurance} Endurance`].filter(Boolean).join(', ');
+  const workouts = ex.workout_count || 0;
 
   return (
     <div className="card-sm" style={{ marginBottom:16 }}>
@@ -155,9 +154,9 @@ function TrainingWeightsEditor({ ex, globalSettings, api, onSaved }) {
       </div>
       <div style={{ fontSize:11, color:'var(--text3)', marginTop:8, lineHeight:1.6 }}>
         Enter any one — the other two are calculated. Rounded to the nearest {ex.round_to} lbs: Endurance and Max round down, Strength rounds up.
-        {linkedText
-          ? <> Linked workouts ({linkedText}) update automatically.</>
-          : <> Pick Strength or Endurance Training on a workout exercise to link it here.</>}
+        {workouts > 0
+          ? <> {workouts === 1 ? 'The workout' : `All ${workouts} workouts`} with this lift use these weights — Endurance or Strength, whichever you pick when starting.</>
+          : <> Add this lift to a workout to use these weights there.</>}
       </div>
       <div style={{ display:'flex', gap:8, marginTop:10 }}>
         {draft ? (<>

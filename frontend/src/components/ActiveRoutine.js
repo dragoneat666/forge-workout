@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { MODE_LABEL } from '../trainingWeights';
 
 const EFFORT_LABELS = { easy:'Easy', moderate:'Moderate', hard:'Hard', sprint:'Sprint' };
 const EFFORT_COLORS = { easy:'#34c759', moderate:'#ffaa00', hard:'#ff6b6b', sprint:'#ff2d55' };
@@ -18,7 +19,7 @@ function playChime() {
 }
 
 export default function ActiveRoutine({ session, routine, days, onComplete, onBack, api, savedProgress={} }) {
-  const { routine_session_id, session_number, routine_name, day_sessions } = session;
+  const { routine_session_id, session_number, routine_name, day_sessions, training_type } = session;
 
   // Flatten all exercises with their day context
   const [allExercises, setAllExercises] = useState(() =>
@@ -106,7 +107,10 @@ export default function ActiveRoutine({ session, routine, days, onComplete, onBa
           }}>← Back</button>
           <div>
             <h1 className="section-title" style={{ marginBottom:0 }}>{routine_name}</h1>
-            <div style={{ fontSize:12, color:'var(--text3)' }}>Session {session_number}</div>
+            <div style={{ fontSize:12, color:'var(--text3)' }}>
+              Session {session_number}
+              {training_type && <span className={`training-badge ${training_type}`} style={{ marginLeft:8 }}>{MODE_LABEL[training_type]}</span>}
+            </div>
           </div>
         </div>
         <div style={{ fontFamily:"'Barlow Condensed',sans-serif", fontSize:28, fontWeight:800, color:'var(--accent)', letterSpacing:2 }}>
