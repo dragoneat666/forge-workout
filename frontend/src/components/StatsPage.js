@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { DEFAULT_SETTINGS, ROUND_OPTIONS, deriveWeights, maxFrom, pctFor } from '../trainingWeights';
+import { parseUtc } from '../dates';
 
 const WEIGHT_FIELDS = [
   { key:'endurance', label:'Endurance', color:'#4aa3ff' },
@@ -273,7 +274,7 @@ function ExerciseGraph({ exId, api }) {
   const data = history.map((h, i) => ({
     session: `S${i+1}`,
     weight: h.weight,
-    date: new Date(h.completed_at).toLocaleDateString('en-US', { month:'short', day:'numeric' }),
+    date: parseUtc(h.completed_at)?.toLocaleDateString('en-US', { month:'short', day:'numeric' }),
   }));
 
   return (

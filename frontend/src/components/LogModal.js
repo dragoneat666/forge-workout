@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
+import { parseUtc } from '../dates';
 
 export default function LogModal({ entry, onSave, onClose, api }) {
   const isCardio = entry.exercise_type === 'cardio' || entry.ex_type === 'cardio';
@@ -37,7 +38,7 @@ export default function LogModal({ entry, onSave, onClose, api }) {
   };
 
   const chartData = history.map(l => ({
-    date: new Date(l.completed_at).toLocaleDateString('en-US',{month:'short',day:'numeric'}),
+    date: parseUtc(l.completed_at)?.toLocaleDateString('en-US',{month:'short',day:'numeric'}),
     weight: l.weight,
     distance: l.distance,
     duration: l.duration_minutes,

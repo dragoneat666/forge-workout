@@ -435,6 +435,36 @@ textarea.form-input {
 .day-card.dragging { opacity: 0.4; }
 .day-card.drag-over { border-color: var(--accent); }
 
+/* ── Edit Workout mode ── */
+.move-btn { min-width: 34px; font-size: 15px; font-weight: 700; }
+.move-btn:disabled { opacity: 0.3; cursor: default; }
+
+/* ── Sets and rest timer (running workout) ── */
+.set-row { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.set-chip {
+  min-height: 34px; padding: 4px 12px; border-radius: 8px; font-size: 13px; font-weight: 600;
+  background: var(--bg4); border: 1px solid var(--border); color: var(--text2); cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.set-chip.heavy { border-color: var(--accent); color: var(--accent); background: #e8ff0018; }
+.set-chip.done { background: #34c75926; border-color: var(--green); color: var(--green); }
+.rest-bar {
+  position: fixed; left: 50%; transform: translateX(-50%); z-index: 900;
+  bottom: calc(12px + var(--safe-bottom, 0px)); width: min(560px, calc(100% - 24px));
+  background: var(--bg2); border: 1px solid var(--accent); border-radius: 12px;
+  overflow: hidden; box-shadow: 0 8px 28px #000c;
+}
+.rest-fill { position: absolute; inset: 0 auto 0 0; background: #e8ff0016; transition: width 1s linear; }
+.rest-body { position: relative; display: flex; align-items: center; gap: 10px; padding: 8px 12px; }
+.rest-count { flex-shrink: 0; text-align: center; }
+.rest-label { font-size: 10px; font-weight: 700; letter-spacing: 1.5px; text-transform: uppercase; color: var(--text3); }
+.rest-time { font-family: 'Barlow Condensed', sans-serif; font-size: 26px; font-weight: 800; color: var(--accent); line-height: 1; letter-spacing: 1px; }
+.rest-next { flex: 1; min-width: 0; font-size: 12px; color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── Weight page ── */
+.weight-layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 24px; align-items: start; }
+.weight-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
+
 /* ── Mobile responsive ───────────────────────────────────────────────────── */
 @media (max-width: 768px) {
   .desktop-nav { display: none !important; }
@@ -454,6 +484,11 @@ textarea.form-input {
   .day-grid {
     grid-template-columns: 1fr !important;
   }
+
+  /* Weight page: Log Weight on top, then the stats two by two */
+  .weight-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .weight-log { order: -1; }
+  .weight-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 
   /* Page headers: let the buttons drop under the title instead of running off screen */
   .flex-between.mb-16 { flex-wrap: wrap; gap: 8px; }
@@ -504,3 +539,11 @@ textarea.form-input {
 .update-banner { display: block; background: var(--accent); color: var(--bg); text-align: center; padding: 10px 16px; font-weight: 700; text-decoration: none; }
 .server-setup { min-height: 100vh; display: grid; place-items: center; padding: calc(20px + var(--safe-top)) 16px calc(20px + var(--safe-bottom)); }
 .server-setup .card { width: 100%; max-width: 420px; }
+
+/* Short message after a workout reminder's "Finish workout" (tap to hide) */
+.app-toast {
+  position: fixed; left: 50%; transform: translateX(-50%); z-index: 1000;
+  bottom: calc(20px + var(--safe-bottom)); max-width: calc(100% - 32px); width: max-content;
+  background: var(--bg3); color: var(--text); border: 1px solid var(--accent); border-radius: 10px;
+  padding: 10px 16px; font-size: 14px; font-weight: 600; box-shadow: 0 6px 24px #000a; cursor: pointer;
+}

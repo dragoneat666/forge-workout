@@ -78,6 +78,55 @@ function TrainingWeightSettings({ api }) {
   );
 }
 
+// Rest between sets in a running workout, per kind of workout (0 turns it off)
+const REST_FIELDS = [
+  ['rest_endurance', 'Endurance Rest (sec)'],
+  ['rest_strength',  'Strength Rest (sec)'],
+  ['rest_other',     'Other Workouts Rest (sec)'],
+];
+function RestTimerSettings({ api }) {
+  const [vals,   setVals]   = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [msg,    setMsg]    = useState(null);
+
+  useEffect(() => {
+    api.get('/settings').then(s => setVals(Object.fromEntries(REST_FIELDS.map(([k]) => [k, s[k] ?? '0'])))).catch(() => {});
+  }, []); // eslint-disable-line
+
+  const save = async () => {
+    setSaving(true); setMsg(null);
+    const body = Object.fromEntries(Object.entries(vals).map(([k, v]) => [k, Number(v)]));
+    const r = await api.put('/settings', body).catch(e => ({ error: e.message }));
+    setSaving(false);
+    setMsg(r.error ? { ok:false, text: r.error } : { ok:true, text:'✓ Saved. Applies to the next workout you start or resume.' });
+  };
+
+  if (!vals) return null;
+  return (
+    <div className="card" style={{ marginBottom:20 }}>
+      <div style={{ fontFamily:"'Barlow Condensed',sans-serif", fontWeight:800, fontSize:18,
+        textTransform:'uppercase', letterSpacing:1, color:'var(--accent)', marginBottom:6 }}>
+        Rest Timer
+      </div>
+      <div style={{ fontSize:13, color:'var(--text3)', marginBottom:14, lineHeight:1.6 }}>
+        Ticking a set or a lift in a workout starts a rest timer. In the phone app the phone buzzes when it's over,
+        even with the screen off. 0 turns it off.
+      </div>
+      <div style={{ display:'flex', gap:16, flexWrap:'wrap', alignItems:'flex-end' }}>
+        {REST_FIELDS.map(([key, label]) => (
+          <div key={key} className="form-group" style={{ flex:1, minWidth:140, margin:0 }}>
+            <label className="form-label">{label}</label>
+            <input type="number" className="form-input" min="0" max="900" step="5" value={vals[key]}
+              onChange={e => setVals(v => ({ ...v, [key]: e.target.value }))} />
+          </div>
+        ))}
+        <button className="btn btn-primary" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+      </div>
+      {msg && <div style={{ fontSize:12, marginTop:10, color: msg.ok ? 'var(--green)' : '#ff6b6b' }}>{msg.text}</div>}
+    </div>
+  );
+}
+
 export default function SettingsPage({ api }) {
   const [status,     setStatus]     = useState(null);
   const [settings,   setSettings]   = useState(null);
@@ -206,6 +255,8 @@ export default function SettingsPage({ api }) {
       </div>
 
       <TrainingWeightSettings api={api} />
+
+      <RestTimerSettings api={api} />
 
       {/* Exercise & Equipment Sync */}
       <ExerciseSyncSection api={api} />

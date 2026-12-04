@@ -4,6 +4,7 @@ import WorkoutModePicker from './WorkoutModePicker';
 import { MODE_LABEL, hasLifts } from '../trainingWeights';
 
 import { apiFetch } from '../server';
+import { sessionLabel, toDateInput, fromDateInput } from '../dates';
 export default function RoutineDetail({ routine: initialRoutine, days, onBack, onReload, api, initialSession=null }) {
   const [routine,       setRoutine]       = useState(initialRoutine);
   const [showAddDay,    setShowAddDay]    = useState(false);
@@ -55,8 +56,8 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
     } catch(e) { alert('Delete failed: ' + e.message); }
   };
 
-  const handleDeleteSession = async (sessionId, sessionNum) => {
-    if (!window.confirm(`Delete Session ${sessionNum}? This cannot be undone.`)) return;
+  const handleDeleteSession = async (sessionId, label) => {
+    if (!window.confirm(`Delete ${label}? This cannot be undone.`)) return;
     try {
       await api.del(`/routine-sessions/${sessionId}`);
       load();
@@ -85,11 +86,6 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
     setDragIdx(null); setDragOverIdx(null);
     await api.put(`/routines/${routine.id}/days/reorder`, { ids: reordered.map(d => d.routine_day_id) });
     load();
-  };
-
-  const formatDate = dt => {
-    const d = new Date(dt);
-    return `${d.getMonth()+1}-${d.getDate()}-${d.getFullYear()}`;
   };
 
   const formatDuration = secs => {
@@ -182,7 +178,7 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
                 <div className="flex-between">
                   <div>
                     <div style={{ fontFamily:"'Barlow Condensed',sans-serif", fontWeight:700, fontSize:16, textTransform:'uppercase' }}>
-                      Session {s.session_number} ({formatDate(s.started_at)})
+                      {sessionLabel(s, sessions)}
                     </div>
                     <div style={{ fontSize:12, color:'var(--text3)', marginTop:2 }}>
                       {s.training_type && <span className={`training-badge ${s.training_type}`} style={{ marginRight:6 }}>{MODE_LABEL[s.training_type]}</span>}
@@ -202,7 +198,7 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
                     {editMode && <>
                       <button className="btn btn-ghost btn-sm" onClick={() => setEditSession(s)}>Edit</button>
                       <button className="btn btn-danger btn-sm"
-                        onClick={() => handleDeleteSession(s.id, s.session_number)}>Delete</button>
+                        onClick={() => handleDeleteSession(s.id, sessionLabel(s, sessions))}>Delete</button>
                     </>}
                   </div>
                 </div>
@@ -221,6 +217,7 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
       {editSession && (
         <SessionEditModal
           session={editSession}
+          label={sessionLabel(editSession, sessions)}
           onSave={async (updates) => {
             await apiFetch(`/api/routine-sessions/${editSession.id}/edit`, {
               method:'PUT', headers:{'Content-Type':'application/json'},
@@ -264,19 +261,14 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
   );
 }
 
-function SessionEditModal({ session, onSave, onClose }) {
-  const toLocalDate = dt => {
-    if (!dt) return '';
-    const d = new Date(dt);
-    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-  };
-  const [date,     setDate]     = React.useState(toLocalDate(session.started_at));
+function SessionEditModal({ session, label, onSave, onClose }) {
+  const [date,     setDate]     = React.useState(toDateInput(session.started_at));
   const [duration, setDuration] = React.useState(Math.round((session.duration_seconds||0)/60));
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" style={{ maxWidth:400 }} onClick={e=>e.stopPropagation()}>
-        <div className="modal-title">Edit Session {session.session_number}</div>
+        <div className="modal-title">Edit {label}</div>
         <div className="form-group">
           <label className="form-label">Date</label>
           <input type="date" className="form-input" value={date} onChange={e=>setDate(e.target.value)} />
@@ -289,7 +281,7 @@ function SessionEditModal({ session, onSave, onClose }) {
         <div className="modal-actions">
           <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
           <button className="btn btn-primary" onClick={() => onSave({
-            date: date ? new Date(date+'T12:00:00').toISOString() : null,
+            date: fromDateInput(date),
             duration_seconds: parseInt(duration||0)*60,
           })}>Save</button>
         </div>

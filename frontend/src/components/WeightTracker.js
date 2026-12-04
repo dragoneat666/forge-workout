@@ -6,7 +6,8 @@ export default function WeightTracker({ api }) {
   const [weight,     setWeight]     = useState('');
   const [unit,       setUnit]       = useState('lbs');
   const [notes,      setNotes]      = useState('');
-  const [date,       setDate]       = useState(new Date().toISOString().split('T')[0]);
+  // Today on this device (toISOString would give the UTC date: tomorrow, in the evening)
+  const [date,       setDate]       = useState(() => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().split('T')[0]);
   const [editLog,    setEditLog]    = useState(null);
   const [loading,    setLoading]    = useState(true);
 
@@ -53,12 +54,12 @@ export default function WeightTracker({ api }) {
         <h1 className="section-title">Weight <span>Tracker</span></h1>
       </div>
 
-      <div style={{ display:'grid', gridTemplateColumns:'1fr 340px', gap:24, alignItems:'start' }}>
+      <div className="weight-layout">
         {/* Left: chart + history */}
         <div>
           {/* Stats row */}
           {logs.length > 0 && (
-            <div style={{ display:'flex', gap:12, marginBottom:20, flexWrap:'wrap' }}>
+            <div className="weight-stats">
               {[
                 { label:'Current', val:`${latest.weight} ${latest.unit}` },
                 { label:'Starting', val: oldest ? `${oldest.weight} ${oldest.unit}` : '—' },
@@ -66,7 +67,7 @@ export default function WeightTracker({ api }) {
                   color: delta < 0 ? 'var(--green)' : delta > 0 ? 'var(--red)' : 'var(--text)' },
                 { label:'Entries', val: logs.length },
               ].map(s => (
-                <div key={s.label} className="card-sm" style={{ flex:1, minWidth:100, textAlign:'center' }}>
+                <div key={s.label} className="card-sm" style={{ textAlign:'center' }}>
                   <div style={{ fontSize:10, letterSpacing:1.5, textTransform:'uppercase', color:'var(--text3)', marginBottom:4 }}>{s.label}</div>
                   <div style={{ fontFamily:"'Barlow Condensed',sans-serif", fontSize:22, fontWeight:800, color: s.color||'var(--accent)' }}>{s.val}</div>
                 </div>
@@ -132,8 +133,8 @@ export default function WeightTracker({ api }) {
           </div>
         </div>
 
-        {/* Right: add entry */}
-        <div className="sticky-panel">
+        {/* Right: add entry (on phones it moves to the top) */}
+        <div className="sticky-panel weight-log">
           <div className="card">
             <div style={{ fontFamily:"'Barlow Condensed',sans-serif", fontWeight:800, fontSize:18, textTransform:'uppercase', letterSpacing:1, color:'var(--accent)', marginBottom:16 }}>
               Log Weight

@@ -13,6 +13,7 @@ import EquipmentLibrary from './components/EquipmentLibrary';
 import SettingsPage     from './components/SettingsPage';
 import { ServerSetup, UpdateBanner, needsServer, useAndroidBack } from './components/AppShell';
 import { apiFetch } from './server';
+import { listenForReminders } from './reminders';
 import './App.css';
 
 export function useApi() {
@@ -45,6 +46,26 @@ function ForgeApp() {
 
   useEffect(() => { loadDays(); loadExercises(); }, []);
 
+  // Workout reminders (Android app): a tap opens that workout; "Finish workout"
+  // leaves a short message here. resumeRequest tells DayDetail which workout.
+  const [toast,         setToast]         = useState('');
+  const [resumeRequest, setResumeRequest] = useState(null);
+  useEffect(() => listenForReminders({
+    onOpen: ({ dayId, sessionId }) => {
+      setSelectedDay({ id: Number(dayId) });
+      setResumeRequest({ sessionId });
+      setView('day');
+      setDrawerOpen(false);
+      loadDays();
+    },
+    onMessage: setToast,
+  }), []); // eslint-disable-line
+  useEffect(() => {
+    if (!toast) return undefined;
+    const t = setTimeout(() => setToast(''), 6000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
   // Close drawer on resize to desktop
   useEffect(() => {
     const handler = () => { if (window.innerWidth > 768) setDrawerOpen(false); };
@@ -74,6 +95,7 @@ function ForgeApp() {
     if (id === 'days') {
       setSelectedDay(null);
     }
+    setResumeRequest(null);
     // Weights may have changed elsewhere (My Stats, Settings), so refetch workouts
     if (id === 'days' || id === 'routines') loadDays();
     setView(id);
@@ -81,6 +103,9 @@ function ForgeApp() {
   };
 
   useAndroidBack({ drawerOpen, closeDrawer: () => setDrawerOpen(false), view, goHome: () => navigate('home') });
+
+  // The open workout (a reminder tap only knows its id until the list loads)
+  const dayShown = selectedDay && (days.find(d => d.id === selectedDay.id) || (selectedDay.name ? selectedDay : null));
 
   const isActive = (id) => view === id || (id === 'days' && view === 'day') || (id === 'routines' && view === 'routine');
 
@@ -135,15 +160,17 @@ function ForgeApp() {
       <main className="app-main">
         {view==='home' && <HomePage onNavigate={navigate} api={api} />}
         {view==='days' && (
-          <WorkoutDays days={days} onSelectDay={d=>{setSelectedDay(d);setView('day');}} onReload={loadDays} api={api} />
+          <WorkoutDays days={days} onSelectDay={d=>{setSelectedDay(d);setResumeRequest(null);setView('day');}} onReload={loadDays} api={api} />
         )}
-        {view==='day' && selectedDay && (
+        {view==='day' && dayShown && (
           <DayDetail
-            day={days.find(d=>d.id===selectedDay.id)||selectedDay}
+            key={dayShown.id}
+            day={dayShown}
             exercises={exercises}
-            onBack={()=>setView('days')}
+            onBack={()=>{setResumeRequest(null);setView('days');}}
             onReload={loadDays}
             api={api}
+            resumeRequest={resumeRequest}
           />
         )}
         {view==='routines' && !selectedRoutine && (
@@ -174,6 +201,8 @@ function ForgeApp() {
         {view==='equipment' && <EquipmentLibrary api={api} />}
         {view==='settings'  && <SettingsPage api={api} />}
       </main>
+
+      {toast && <div className="app-toast" role="status" onClick={() => setToast('')}>{toast}</div>}
     </div>
   );
 }

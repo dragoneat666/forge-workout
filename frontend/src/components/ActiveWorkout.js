@@ -1,7 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { DEFAULT_MODES, MODE_LABEL, deriveWeights, liftSettings } from '../trainingWeights';
 
-import { apiFetch, serverPath } from '../server';
+import { apiFetch, serverPath, isNative } from '../server';
+import { scheduleWorkoutReminders, cancelWorkoutReminders, scheduleRestEnd, cancelRestEnd } from '../reminders';
+import { parseUtc, sessionLabel } from '../dates';
+
+const AUTO_FINISH_SECONDS = 2 * 60 * 60;
+
 function playChime() {
   try {
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -28,7 +33,6 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
     });
     return map;
   });
-  const [elapsed,      setElapsed]      = useState(0);
   const [showOverload, setShowOverload] = useState(false);
   const [keepGoing,    setKeepGoing]    = useState(false);
   const [expandedExs,  setExpandedExs]  = useState(new Set()); // expanded exercise ids
@@ -44,33 +48,131 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
   const timerRef        = useRef(null);
   const saveRef         = useRef(null);
   const cardioTimerRefs = useRef({});
-  const elapsedRef      = useRef(savedProgress.elapsed_seconds || 0);
+  // Workouts started since auto-finish arrived run on the clock from their start,
+  // so the time keeps going while the phone sleeps, and the server finishes them
+  // 2 hours in. Older ones count time spent on this screen, as before.
+  const startMs  = session.auto_finish_at ? parseUtc(session.started_at)?.getTime() : null;
+  const finishMs = session.auto_finish_at ? Date.parse(session.auto_finish_at) : null;
+  const clockElapsed = () => Math.min(AUTO_FINISH_SECONDS, Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+  const elapsedRef = useRef(startMs ? clockElapsed() : (savedProgress.elapsed_seconds || 0));
+  const [elapsed, setElapsed] = useState(elapsedRef.current);
+  const endedRef = useRef(false);   // finished here or elsewhere: stop everything once
+
+  // Rest timer between sets: { endsAt, total, next } while resting. Its length
+  // comes from Settings (per Endurance / Strength / other workouts; 0 = off).
+  const [restSecs, setRestSecs] = useState(0);
+  const [rest,     setRest]     = useState(null);
+  const restRef = useRef(null);
+  useEffect(() => {
+    api.get('/settings').then(s => {
+      const v = Number(s?.[`rest_${mode || 'other'}`]);
+      setRestSecs(Number.isFinite(v) && v > 0 ? v : 0);
+    }).catch(() => {});
+  }, []); // eslint-disable-line
+  const putRest = r => { restRef.current = r; setRest(r); };
+  const startRest = (next) => {
+    if (!restSecs || endedRef.current) return;
+    const r = { endsAt: Date.now() + restSecs * 1000, total: restSecs, next };
+    putRest(r);
+    scheduleRestEnd({ at: r.endsAt, body: next ? `Next: ${next}` : '' });
+  };
+  const addRest = secs => {
+    const r = restRef.current;
+    if (!r) return;
+    const nr = { ...r, endsAt: r.endsAt + secs * 1000, total: r.total + secs };
+    putRest(nr);
+    scheduleRestEnd({ at: nr.endsAt, body: nr.next ? `Next: ${nr.next}` : '' });
+  };
+  const skipRest = () => { putRest(null); cancelRestEnd(); };
+  // What comes after this lift: the next unticked one, in order
+  const nextLiftAfter = (ex) => {
+    const list = sessionData.exercises;
+    const idx = list.findIndex(e => e.id === ex.id);
+    return [...list.slice(idx + 1), ...list.slice(0, idx)].find(e => !e.completed) || null;
+  };
+
+  // The workout was finished somewhere else: from the reminder, on another
+  // device, or by the 2-hour limit. Leave the screen (saying why, if asked).
+  const finishedElsewhere = (message) => {
+    if (endedRef.current) return;
+    endedRef.current = true;
+    clearInterval(timerRef.current);
+    clearInterval(saveRef.current);
+    cancelWorkoutReminders(session.id);
+    cancelRestEnd();
+    if (message) window.alert(message);
+    onComplete();
+  };
+  const finishedMessage = () => (finishMs && Date.now() >= finishMs
+    ? 'This workout was left running for 2 hours, so it was finished as it was.'
+    : 'This workout was already finished.');
+
+  // Saves the time and cardio stages; the reply says if it was finished meanwhile
+  const saveProgress = () => {
+    if (endedRef.current) return;
+    const cardioTimers = {};
+    Object.entries(cardioTimerRefs.current).forEach(([id, data]) => {
+      if (data) cardioTimers[id] = data;
+    });
+    apiFetch(`/api/sessions/${session.id}/progress`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ elapsed_seconds: elapsedRef.current, cardio_timers: cardioTimers }),
+    }).then(r => r.json()).then(res => {
+      if (res.missing) finishedElsewhere('This workout no longer exists.');
+      else if (res.completed_at) finishedElsewhere(finishedMessage());
+    }).catch(() => {});
+  };
 
   useEffect(() => {
     timerRef.current = setInterval(() => {
-      elapsedRef.current += 1;
-      if (elapsedRef.current >= 7200) {
-        clearInterval(timerRef.current);
-        clearInterval(saveRef.current);
-        handleComplete('Auto-completed after 2 hours');
-        return;
+      // Rest over: the app's notification buzzes (even with the phone asleep);
+      // the website chimes instead
+      const r = restRef.current;
+      if (r && Date.now() >= r.endsAt) {
+        restRef.current = null;
+        setRest(null);
+        if (!isNative && !document.hidden) {
+          playChime();
+          try { navigator.vibrate?.([300, 150, 300]); } catch (e) {}
+        }
+      }
+      if (startMs) {
+        elapsedRef.current = clockElapsed();
+      } else {
+        elapsedRef.current += 1;
+        if (elapsedRef.current >= AUTO_FINISH_SECONDS) {
+          clearInterval(timerRef.current);
+          clearInterval(saveRef.current);
+          handleComplete('Auto-completed after 2 hours');
+          return;
+        }
       }
       setElapsed(elapsedRef.current);
     }, 1000);
-    // Save progress every 30 seconds
-    saveRef.current = setInterval(() => {
-      const cardioTimers = {};
-      Object.entries(cardioTimerRefs.current).forEach(([id, data]) => {
-        if (data) cardioTimers[id] = data;
-      });
-      apiFetch(`/api/sessions/${session.id}/progress`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ elapsed_seconds: elapsedRef.current, cardio_timers: cardioTimers }),
-      }).catch(() => {});
-    }, 30000);
-    return () => { clearInterval(timerRef.current); clearInterval(saveRef.current); };
+    // Save progress every 30 seconds, and check right away on coming back to the app
+    saveRef.current = setInterval(saveProgress, 30000);
+    const onVisible = () => { if (!document.hidden) saveProgress(); };
+    const onFinished = e => { if (String(e.detail?.sessionId) === String(session.id)) finishedElsewhere(null); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('forge:workout-finished', onFinished);
+    return () => {
+      clearInterval(timerRef.current); clearInterval(saveRef.current);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('forge:workout-finished', onFinished);
+    };
   }, []);
+
+  // Phone reminders 30 and 60 minutes after the last tick (Android app only).
+  // Leaving with Back keeps them: the workout is still open.
+  const doneKey = sessionData.exercises.map(e => (e.completed ? 1 : 0)).join('');
+  useEffect(() => {
+    if (endedRef.current) return;
+    scheduleWorkoutReminders({
+      sessionId: session.id, dayId: day.id, dayName: day.name,
+      exercises: sessionData.exercises, autoFinishAt: session.auto_finish_at,
+    });
+  }, [doneKey]); // eslint-disable-line
 
   const allChecked = sessionData.exercises.length > 0 &&
     sessionData.exercises.every(e => e.completed);
@@ -129,13 +231,44 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
       if (ex.planChanged)   await api.put(`/session-exercises/${ex.id}/plan`, { sets: ex.sets, reps: ex.reps, update_routine: update });
     }
     const newVal = !ex.completed;
-    await api.put(`/session-exercises/${ex.id}/complete`, { completed: newVal });
+    const res = await api.put(`/session-exercises/${ex.id}/complete`, { completed: newVal });
+    if (res?.finished) { finishedElsewhere(finishedMessage()); return; }
+    // Ticking a lift ticks all its sets; unticking it unticks the last one
     setSessionData(prev => ({
       ...prev,
       exercises: prev.exercises.map(e =>
-        e.id === ex.id ? { ...e, completed: newVal, weightChanged: false, planChanged: false } : e
+        e.id === ex.id ? {
+          ...e, completed: newVal, weightChanged: false, planChanged: false,
+          sets_done: newVal ? e.sets : Math.min(e.sets_done || 0, Math.max((parseInt(e.sets) || 0) - 1, 0)),
+        } : e
       )
     }));
+    // Rest before the next lift (none after the last one, or after cardio)
+    if (newVal && (ex.exercise_type || ex.ex_type || 'strength') !== 'cardio') {
+      const next = nextLiftAfter(ex);
+      if (next) startRest(next.exercise_name);
+    }
+  };
+
+  // Tap a set: ticks every set up to it, or unticks from it if it was ticked.
+  // The last set ticks the lift (asking about a changed weight, as the box does).
+  const tickSet = async (ex, num) => {
+    if (endedRef.current) return;
+    const sets = parseInt(ex.sets) || 0;
+    const done = ex.completed ? sets : Math.min(ex.sets_done || 0, sets);
+    const next = num > done ? num : num - 1;
+    if (next >= sets) {
+      if (!ex.completed) await toggleExercise(ex);
+      return;
+    }
+    const res = await api.put(`/session-exercises/${ex.id}/sets`, { sets_done: next });
+    if (res?.finished) { finishedElsewhere(finishedMessage()); return; }
+    if (res?.error) return;
+    setSessionData(prev => ({
+      ...prev,
+      exercises: prev.exercises.map(e => e.id === ex.id ? { ...e, sets_done: next, completed: false } : e),
+    }));
+    if (next > done) startRest(`${ex.exercise_name}, set ${next + 1} of ${sets}`);
   };
 
   const handleNoteChange = async (exId, note) => {
@@ -147,19 +280,31 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
   };
 
   const handleComplete = async (autoNote='') => {
+    if (endedRef.current) return;
+    endedRef.current = true;
     setCompleting(true);
-    clearInterval(timerRef.current);
-    clearInterval(saveRef.current);
     const entryOverloads = {};
     Object.entries(overloadMap).forEach(([entryId, apply]) => {
       entryOverloads[entryId] = apply;
     });
-    await api.put(`/sessions/${sessionData.id}/complete`, {
-      duration_seconds: elapsedRef.current,
-      apply_overload: true,
-      entry_overloads: entryOverloads,
-      notes: autoNote,
-    });
+    try {
+      await api.put(`/sessions/${sessionData.id}/complete`, {
+        duration_seconds: elapsedRef.current,
+        apply_overload: true,
+        entry_overloads: entryOverloads,
+        notes: autoNote,
+      });
+    } catch (e) {
+      // Not saved (no signal?): stay on the workout so it can be tried again
+      endedRef.current = false;
+      setCompleting(false);
+      window.alert(`Couldn't save the workout: ${e.message}`);
+      return;
+    }
+    clearInterval(timerRef.current);
+    clearInterval(saveRef.current);
+    cancelWorkoutReminders(sessionData.id);
+    cancelRestEnd();
     onComplete();
   };
 
@@ -204,7 +349,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
           <div>
             <h1 className="section-title" style={{ marginBottom:0 }}>{day.name}</h1>
             <div style={{ fontSize:12, color:'var(--text3)' }}>
-              Session {sessionData.session_number}
+              {sessionLabel(sessionData)}
               {mode && <span className={`training-badge ${mode}`} style={{ marginLeft:8 }}>{MODE_LABEL[mode]}</span>}
             </div>
           </div>
@@ -404,19 +549,22 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
                         <ExerciseExpand ex={ex} />
                       )}
 
-                      {/* Heavy last set breakdown */}
-                      {setBreakdown && !isCardio && (
-                        <div style={{ display:'flex', gap:6, marginTop:6, flexWrap:'wrap' }}>
-                          {setBreakdown.map(s => (
-                            <div key={s.num} style={{
-                              padding:'3px 10px', borderRadius:6, fontSize:12, fontWeight:600,
-                              background: s.isHeavy ? '#e8ff0018' : 'var(--bg4)',
-                              border: `1px solid ${s.isHeavy ? 'var(--accent)' : 'var(--border)'}`,
-                              color: s.isHeavy ? 'var(--accent)' : 'var(--text2)',
-                            }}>
-                              Set {s.num}: {s.weight} lbs{s.isHeavy ? ' 🔥' : ''}
-                            </div>
-                          ))}
+                      {/* Sets: tap each one as it's done (starts the rest timer).
+                          A heavy last set shows each set's weight. */}
+                      {!isCardio && (parseInt(ex.sets) || 0) > 0 && (
+                        <div className="set-row">
+                          {Array.from({ length: parseInt(ex.sets) }, (_, i) => {
+                            const num  = i + 1;
+                            const done = !!ex.completed || num <= (ex.sets_done || 0);
+                            const s    = setBreakdown?.[i];
+                            return (
+                              <button key={num} type="button" onClick={() => tickSet(ex, num)}
+                                className={`set-chip${done ? ' done' : ''}${s?.isHeavy ? ' heavy' : ''}`}
+                                aria-pressed={done} title={done ? 'Untick this set' : 'Tick this set'}>
+                                {done ? '✓ ' : ''}Set {num}{s ? `: ${s.weight} lbs` : ''}{s?.isHeavy ? ' 🔥' : ''}
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -444,6 +592,28 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
           ✓ Complete
         </button>
       </div>
+
+      {/* Rest timer: sits at the bottom of the screen while resting */}
+      {rest && (() => {
+        const left = Math.max(0, Math.ceil((rest.endsAt - Date.now()) / 1000));
+        return (
+          <>
+            <div style={{ height:76 }} />
+            <div className="rest-bar" role="timer" aria-label="Rest timer">
+              <div className="rest-fill" style={{ width:`${Math.min(100, (left / rest.total) * 100)}%` }} />
+              <div className="rest-body">
+                <div className="rest-count">
+                  <div className="rest-label">Rest</div>
+                  <div className="rest-time">{formatTime(left)}</div>
+                </div>
+                <div className="rest-next">{rest.next ? <>Next: <strong>{rest.next}</strong></> : 'Rest'}</div>
+                <button className="btn btn-ghost btn-sm" onClick={() => addRest(30)}>+30s</button>
+                <button className="btn btn-primary btn-sm" onClick={skipRest}>Skip</button>
+              </div>
+            </div>
+          </>
+        );
+      })()}
 
       {/* Progressive overload prompt */}
       {showOverload && (

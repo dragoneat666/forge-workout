@@ -1,12 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import BodyDiagram, { MUSCLE_GROUPS } from './BodyDiagram';
 import EntryModal from './EntryModal';
 import ActiveWorkout from './ActiveWorkout';
 import WorkoutModePicker from './WorkoutModePicker';
 import { MODE_LABEL, MODE_ORDER, hasLifts } from '../trainingWeights';
-
 import { apiFetch, serverPath } from '../server';
-export default function DayDetail({ day, exercises, onBack, onReload, api }) {
+import { cancelWorkoutReminders } from '../reminders';
+import { sessionLabel, toDateInput, fromDateInput } from '../dates';
+
+// resumeRequest: { sessionId } when a workout reminder was tapped: open that
+// workout straight away if it's still running
+export default function DayDetail({ day, exercises, onBack, onReload, api, resumeRequest }) {
   const [showAdd,       setShowAdd]       = useState(false);
   const [editEntry,     setEditEntry]     = useState(null);
   const [sessions,      setSessions]      = useState([]);
@@ -16,8 +20,18 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
   const [expandedEntry, setExpandedEntry] = useState(null);
   const [loadingSess,   setLoadingSess]   = useState(true);
   const [pickMode,      setPickMode]      = useState(false);
+  // Edit Workout mode: adding, editing, removing and reordering lifts and
+  // renaming the workout only happen after tapping "Edit Workout".
+  const [editing,       setEditing]       = useState(false);
+  const [order,         setOrder]         = useState(day.entries || []);
+  const [details,       setDetails]       = useState({ name: day.name, description: day.description || '' });
+  const saving  = useRef(Promise.resolve());
+  const pending = useRef(0);
 
-  const entries = day.entries || [];
+  // While editing, the list shows the order on screen (moves save in the
+  // background); otherwise it shows what the server sent.
+  useEffect(() => { if (pending.current === 0) setOrder(day.entries || []); }, [day.entries]);
+  const entries = editing ? order : (day.entries || []);
 
   const loadSessions = () => {
     api.get(`/days/${day.id}/sessions`).then(s => { setSessions(s); setLoadingSess(false); });
@@ -25,9 +39,26 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
 
   useEffect(() => { loadSessions(); }, [day.id]);
 
-  const handleDeleteSession = async (sessionId, sessionNum) => {
-    if (!window.confirm(`Delete Session ${sessionNum}? This cannot be undone.`)) return;
+  // A workout finished from its reminder: show it in the history
+  useEffect(() => {
+    const onFinished = () => loadSessions();
+    window.addEventListener('forge:workout-finished', onFinished);
+    return () => window.removeEventListener('forge:workout-finished', onFinished);
+  }, [day.id]);
+
+  useEffect(() => {
+    if (!resumeRequest) return;
+    api.get(`/days/${day.id}/sessions`).then(list => {
+      setSessions(list); setLoadingSess(false);
+      const open = list.find(s => String(s.id) === String(resumeRequest.sessionId) && !s.completed_at);
+      if (open) setActiveSession(cur => (cur && cur.id === open.id ? cur : open));
+    });
+  }, [resumeRequest]); // eslint-disable-line
+
+  const handleDeleteSession = async (sessionId, label) => {
+    if (!window.confirm(`Delete ${label}? This cannot be undone.`)) return;
     await api.del(`/sessions/${sessionId}`);
+    cancelWorkoutReminders(sessionId);
     loadSessions();
   };
 
@@ -45,29 +76,62 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
   const [dragIdx,     setDragIdx]     = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
 
+  // Saves a new order. Moves show at once; saves run one after another and the
+  // workout reloads once the last one is done, so quick taps don't jump around.
+  const saveOrder = (reordered) => {
+    setOrder(reordered);
+    pending.current += 1;
+    saving.current = saving.current
+      .then(() => api.put(`/days/${day.id}/entries/reorder`, { ids: reordered.map(e => e.id) }))
+      .catch(() => {})
+      .then(() => { pending.current -= 1; if (pending.current === 0) onReload(); });
+  };
+  const moveEntry = (idx, step) => {
+    const to = idx + step;
+    if (to < 0 || to >= order.length) return;
+    const reordered = [...order];
+    [reordered[idx], reordered[to]] = [reordered[to], reordered[idx]];
+    saveOrder(reordered);
+  };
+
+  // Dragging works with a mouse (computer); on a phone use the arrows
   const handleDragStart = (e, idx) => { setDragIdx(idx); e.dataTransfer.effectAllowed='move'; };
   const handleDragOver  = (e, idx) => { e.preventDefault(); e.dataTransfer.dropEffect='move'; setDragOverIdx(idx); };
-  const handleDrop = async (e, dropIdx) => {
+  const handleDrop = (e, dropIdx) => {
     e.preventDefault();
     if (dragIdx===null||dragIdx===dropIdx) { setDragIdx(null); setDragOverIdx(null); return; }
-    const reordered = [...entries];
+    const reordered = [...order];
     const [moved] = reordered.splice(dragIdx, 1);
     reordered.splice(dropIdx, 0, moved);
     setDragIdx(null); setDragOverIdx(null);
-    await api.put(`/days/${day.id}/entries/reorder`, { ids: reordered.map(e => e.id) });
-    onReload();
+    saveOrder(reordered);
   };
   const handleDragEnd = () => { setDragIdx(null); setDragOverIdx(null); };
+
+  const startEditing = () => {
+    setOrder(day.entries || []);
+    setDetails({ name: day.name, description: day.description || '' });
+    setExpandedEntry(null);
+    setEditing(true);
+  };
+  const finishEditing = async () => {
+    const name = details.name.trim();
+    if (name && (name !== day.name || details.description !== (day.description || ''))) {
+      await api.put(`/days/${day.id}`, { name, description: details.description });
+      onReload();
+    }
+    setEditing(false);
+  };
 
   const handleAdd    = async d => { await api.post(`/days/${day.id}/entries`, d); setShowAdd(false); onReload(); };
   const handleEdit   = async d => { await api.put(`/entries/${editEntry.id}`, d); setEditEntry(null); onReload(); };
   const handleDelete = async id => { if (!window.confirm('Remove this exercise?')) return; await api.del(`/entries/${id}`); onReload(); };
 
   const handleBeginWorkout = async () => {
-    // Check for in-progress session first
-    const inProgress = sessions.find(s => !s.completed_at);
+    // Check for in-progress session first (the newest, if several were left open)
+    const inProgress = sessions.filter(s => !s.completed_at).pop();
     if (inProgress) {
-      if (window.confirm(`You have Session ${inProgress.session_number} in progress. Resume it?`)) {
+      if (window.confirm(`${sessionLabel(inProgress, sessions)} is still in progress. Resume it?`)) {
         setActiveSession(inProgress);
         return;
       }
@@ -89,11 +153,6 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
     onReload();
   };
 
-  const formatDate = dt => {
-    const d = new Date(dt);
-    return `${d.getMonth()+1}-${d.getDate()}-${d.getFullYear()}`;
-  };
-
   const formatDuration = secs => {
     if (!secs) return '';
     const m = Math.floor(secs/60), s = secs%60;
@@ -104,6 +163,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
   if (activeSession) {
     return (
       <ActiveWorkout
+        key={activeSession.id}
         session={activeSession}
         day={day}
         exercises={exercises}
@@ -119,17 +179,39 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
     <div>
       <div className="flex-between mb-16">
         <div className="flex-center gap-12">
-          <button className="btn btn-ghost btn-sm" data-back onClick={onBack}>← Back</button>
+          <button className="btn btn-ghost btn-sm" data-back onClick={async () => { if (editing) await finishEditing(); onBack(); }}>← Back</button>
           <div>
             <h1 className="section-title" style={{ marginBottom:0 }}>{day.name}</h1>
             {day.description && <div className="text-muted text-sm">{day.description}</div>}
           </div>
         </div>
         <div style={{ display:'flex', gap:8 }}>
-          <button className="btn btn-ghost btn-sm" onClick={() => setShowAdd(true)}>+ Exercise</button>
-          <button className="btn btn-primary" onClick={handleBeginWorkout}>▶ Begin Workout</button>
+          {editing ? (<>
+            <button className="btn btn-ghost btn-sm" onClick={() => setShowAdd(true)}>+ Exercise</button>
+            <button className="btn btn-primary" onClick={finishEditing}>✓ Done</button>
+          </>) : (<>
+            <button className="btn btn-ghost btn-sm" onClick={startEditing}>✏️ Edit Workout</button>
+            <button className="btn btn-primary" onClick={handleBeginWorkout}>▶ Begin Workout</button>
+          </>)}
         </div>
       </div>
+
+      {editing && (
+        <div className="card edit-workout-panel mb-16">
+          <div className="form-row">
+            <div className="form-group">
+              <label className="form-label">Workout name</label>
+              <input className="form-input" value={details.name} onChange={e => setDetails(d => ({ ...d, name: e.target.value }))} />
+            </div>
+            <div className="form-group">
+              <label className="form-label">Description</label>
+              <input className="form-input" value={details.description} placeholder="Optional"
+                onChange={e => setDetails(d => ({ ...d, description: e.target.value }))} />
+            </div>
+          </div>
+          <div className="text-muted text-sm">Move lifts with ↑ ↓ (or drag them on a computer). Tap Done when you're finished.</div>
+        </div>
+      )}
 
       <div className="detail-layout">
         <div>
@@ -147,13 +229,13 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
                 return (
                   <div key={entry.id}
                     className={`entry-row ${dragIdx===i?'dragging':''} ${dragOverIdx===i&&dragIdx!==i?'drag-over':''}`}
-                    draggable
-                    onDragStart={e => handleDragStart(e, i)}
-                    onDragOver={e => handleDragOver(e, i)}
-                    onDrop={e => handleDrop(e, i)}
-                    onDragEnd={handleDragEnd}>
+                    draggable={editing}
+                    onDragStart={editing ? e => handleDragStart(e, i) : undefined}
+                    onDragOver={editing ? e => handleDragOver(e, i) : undefined}
+                    onDrop={editing ? e => handleDrop(e, i) : undefined}
+                    onDragEnd={editing ? handleDragEnd : undefined}>
                     <div className="flex-between">
-                      <div className="drag-handle" onClick={e=>e.stopPropagation()} style={{ marginRight:4 }}>⠿</div>
+                      {editing && <div className="drag-handle" onClick={e=>e.stopPropagation()} style={{ marginRight:4 }}>⠿</div>}
                       <div style={{ flex:1, minWidth:0 }}>
                         <div style={{ display:'flex', alignItems:'center', gap:8 }}>
                           <div className="entry-name">{entry.exercise_name}</div>
@@ -208,16 +290,23 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
                         )}
                       </div>
                       <div className="entry-actions">
-                        <button className="btn btn-ghost btn-sm"
-                          onClick={() => setExpandedEntry(isExpanded ? null : entry.id)}
-                          title={isExpanded ? 'Collapse' : 'Expand'}>
-                          {isExpanded ? '▲' : '▼'}
-                        </button>
-                        <button className="btn btn-ghost btn-sm" onClick={() => setEditEntry(entry)}>Edit</button>
-                        <button className="btn btn-danger btn-sm" onClick={() => handleDelete(entry.id)}>✕</button>
+                        {editing ? (<>
+                          <button className="btn btn-ghost btn-sm move-btn" disabled={i === 0}
+                            onClick={() => moveEntry(i, -1)} title="Move up" aria-label="Move up">↑</button>
+                          <button className="btn btn-ghost btn-sm move-btn" disabled={i === entries.length - 1}
+                            onClick={() => moveEntry(i, 1)} title="Move down" aria-label="Move down">↓</button>
+                          <button className="btn btn-ghost btn-sm" onClick={() => setEditEntry(entry)}>Edit</button>
+                          <button className="btn btn-danger btn-sm" onClick={() => handleDelete(entry.id)}>✕</button>
+                        </>) : (
+                          <button className="btn btn-ghost btn-sm"
+                            onClick={() => setExpandedEntry(isExpanded ? null : entry.id)}
+                            title={isExpanded ? 'Collapse' : 'Expand'}>
+                            {isExpanded ? '▲' : '▼'}
+                          </button>
+                        )}
                       </div>
                     </div>
-                    {isExpanded && (
+                    {isExpanded && !editing && (
                       <div style={{ marginTop:14, borderTop:'1px solid var(--border)', paddingTop:14 }}>
                         {entry.exercise_description && (
                           <p style={{ fontSize:13, color:'var(--text2)', marginBottom:10, lineHeight:1.6 }}>
@@ -261,7 +350,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
                     <div className="flex-between">
                       <div>
                         <div style={{ fontFamily:"'Barlow Condensed',sans-serif", fontWeight:700, fontSize:16, textTransform:'uppercase' }}>
-                          Session {s.session_number} ({formatDate(s.started_at)})
+                          {sessionLabel(s, sessions)}
                         </div>
                         <div style={{ fontSize:12, color:'var(--text3)', marginTop:2 }}>
                           {s.training_type && <span className={`training-badge ${s.training_type}`} style={{ marginRight:6 }}>{MODE_LABEL[s.training_type]}</span>}
@@ -276,7 +365,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
                         }
                         {editMode && <>
                           <button className="btn btn-ghost btn-sm" onClick={() => setEditSession(s)}>Edit</button>
-                          <button className="btn btn-danger btn-sm" onClick={() => handleDeleteSession(s.id, s.session_number)}>Delete</button>
+                          <button className="btn btn-danger btn-sm" onClick={() => handleDeleteSession(s.id, sessionLabel(s, sessions))}>Delete</button>
                         </>}
                       </div>
                     </div>
@@ -320,6 +409,7 @@ export default function DayDetail({ day, exercises, onBack, onReload, api }) {
       {editSession && (
         <SessionEditModal
           session={editSession}
+          label={sessionLabel(editSession, sessions)}
           onSave={async (updates) => {
             await apiFetch(`/api/sessions/${editSession.id}/edit`, {
               method:'PUT', headers:{'Content-Type':'application/json'},
@@ -406,20 +496,15 @@ function SessionExerciseChip({ ex }) {
   );
 }
 
-function SessionEditModal({ session, onSave, onClose }) {
-  const toLocalDate = dt => {
-    if (!dt) return '';
-    const d = new Date(dt);
-    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-  };
-  const [date,     setDate]     = useState(toLocalDate(session.started_at));
+function SessionEditModal({ session, label, onSave, onClose }) {
+  const [date,     setDate]     = useState(toDateInput(session.started_at));
   const [duration, setDuration] = useState(Math.round((session.duration_seconds||0)/60));
   const [notes,    setNotes]    = useState(session.notes||'');
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal" style={{ maxWidth:400 }} onClick={e=>e.stopPropagation()}>
-        <div className="modal-title">Edit Session {session.session_number}</div>
+        <div className="modal-title">Edit {label}</div>
         <div className="form-group">
           <label className="form-label">Date</label>
           <input type="date" className="form-input" value={date} onChange={e=>setDate(e.target.value)} />
@@ -438,7 +523,7 @@ function SessionEditModal({ session, onSave, onClose }) {
         <div className="modal-actions">
           <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
           <button className="btn btn-primary" onClick={() => onSave({
-            date: date ? new Date(date).toISOString() : null,
+            date: fromDateInput(date),
             duration_seconds: parseInt(duration||0)*60,
             notes,
           })}>Save</button>

@@ -225,6 +225,8 @@ safeAlter('exercise_maxes', 'round_to', 'REAL DEFAULT NULL');
 safeAlter('workout_sessions', 'training_type', "TEXT DEFAULT ''");
 safeAlter('routine_sessions', 'training_type', "TEXT DEFAULT ''");
 safeAlter('workout_logs', 'training_type', "TEXT DEFAULT ''");
+safeAlter('workout_sessions', 'last_activity_at', 'TEXT');
+safeAlter('session_exercises', 'sets_done', 'INTEGER DEFAULT 0');
 
 // ── App settings table ────────────────────────────────────────────────────────
 db.exec(`
@@ -897,12 +899,12 @@ app.get('/api/stats/summary', (req, res) => {
 });
 
 app.get('/api/days/:dayId/sessions', (req, res) => {
-  const sessions = db.prepare('SELECT * FROM workout_sessions WHERE day_id=? ORDER BY session_number ASC').all(req.params.dayId);
+  const sessions = db.prepare('SELECT * FROM workout_sessions WHERE day_id=? ORDER BY started_at ASC, id ASC').all(req.params.dayId);
   const getExercises = db.prepare(`
     SELECT se.id, se.session_id, se.exercise_id, se.entry_id, se.weight, se.sets, se.reps,
            se.distance, se.distance_unit, se.duration_minutes, se.target_speed,
            se.last_set_bump, se.last_set_bump_type, se.last_set_bump_value,
-           se.completed, se.temporary, COALESCE(se.note, '') as note,
+           se.completed, se.temporary, COALESCE(se.note, '') as note, COALESCE(se.sets_done, 0) as sets_done,
            e.name as exercise_name, e.primary_muscles, e.secondary_muscles,
            e.image_path, e.description as exercise_description, e.exercise_type as ex_type,
            we.cardio_mode, we.cardio_stages
@@ -913,6 +915,7 @@ app.get('/api/days/:dayId/sessions', (req, res) => {
   `);
   res.json(sessions.map(s => ({
     ...s,
+    auto_finish_at: autoFinishAt(s),
     exercises: getExercises.all(s.id).map(e => ({
       ...e,
       exercise_type:    e.ex_type || 'strength',
@@ -970,16 +973,19 @@ app.post('/api/days/:dayId/sessions', (req, res) => {
   const sessionId = r.lastInsertRowid;
   copyEntriesToSession(sessionId, dayId, mode);
   const session = db.prepare('SELECT * FROM workout_sessions WHERE id=?').get(sessionId);
-  res.json({ ...session, exercises: sessionExerciseRows(sessionId) });
+  res.json({ ...session, auto_finish_at: autoFinishAt(session), exercises: sessionExerciseRows(sessionId) });
 });
 
 // Save workout progress (elapsed time + cardio stage positions)
 app.put('/api/sessions/:id/progress', express.json(), (req, res) => {
   const { elapsed_seconds=0, cardio_timers={} } = req.body;
   const progress = JSON.stringify({ elapsed_seconds, cardio_timers, saved_at: new Date().toISOString() });
-  db.prepare('UPDATE workout_sessions SET progress_data=?, duration_seconds=? WHERE id=?')
+  // A finished session keeps its final time; the reply tells the workout
+  // screen it was finished elsewhere (reminder, 2-hour limit)
+  db.prepare('UPDATE workout_sessions SET progress_data=?, duration_seconds=? WHERE id=? AND completed_at IS NULL')
     .run(progress, elapsed_seconds, req.params.id);
-  res.json({ ok:true });
+  const s = db.prepare('SELECT completed_at FROM workout_sessions WHERE id=?').get(req.params.id);
+  res.json({ ok:true, completed_at: s ? s.completed_at : null, missing: !s });
 });
 
 // Add temporary exercise to active session
@@ -1062,40 +1068,136 @@ app.delete('/api/sessions/:id', (req, res) => {
   res.json({ ok:true });
 });
 
-// Complete a session
-app.put('/api/sessions/:id/complete', (req, res) => {
-  const { duration_seconds=0, apply_overload=false, entry_overloads={}, notes='' } = req.body;
-  const sessionId = req.params.id;
+// Finish a session: log its ticked lifts and raise the weight of the ones set to
+// overload. overload: false (none), 'default' (lifts whose workout entry has an
+// increase set, as the workout screen starts out), or an { entryId: bool } map
+// (an empty map means every ticked lift). A finished session is left alone, so
+// the same workout is never logged twice. Returns whether it finished it.
+const completeSession = db.transaction((sessionId, { duration_seconds = 0, notes = '', overload = false } = {}) => {
+  const session = db.prepare('SELECT * FROM workout_sessions WHERE id=?').get(sessionId);
+  if (!session || session.completed_at) return false;
 
   db.prepare('UPDATE workout_sessions SET completed_at=CURRENT_TIMESTAMP, duration_seconds=?, notes=? WHERE id=?')
     .run(duration_seconds, notes, sessionId);
-
-  const session = db.prepare('SELECT * FROM workout_sessions WHERE id=?').get(sessionId);
   const exercises = db.prepare('SELECT * FROM session_exercises WHERE session_id=?').all(sessionId);
 
   // Log each completed exercise
-  exercises.filter(e => e.completed).forEach(e => {
-    db.prepare(`INSERT INTO workout_logs (day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,training_type)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-      session.day_id, e.entry_id, e.exercise_id, 'strength',
-      e.weight, e.sets, e.reps, e.distance, e.distance_unit, e.duration_minutes, e.target_speed, session.training_type || '');
-  });
+  const log = db.prepare(`INSERT INTO workout_logs (day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,training_type)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+  exercises.filter(e => e.completed).forEach(e => log.run(
+    session.day_id, e.entry_id, e.exercise_id, 'strength',
+    e.weight, e.sets, e.reps, e.distance, e.distance_unit, e.duration_minutes, e.target_speed, session.training_type || ''));
 
-  // Apply progressive overload if requested
-  if (apply_overload) {
-    // Use per-entry overload map if provided, otherwise fall back to apply_overload bool
-    const shouldApply = e => Object.keys(entry_overloads).length > 0 ? !!entry_overloads[String(e.entry_id)] : true;
+  if (overload) {
+    const increase = db.prepare('SELECT weight_increase_value FROM workout_entries WHERE id=?');
+    const shouldApply = overload === 'default'
+      ? e => (increase.get(e.entry_id)?.weight_increase_value || 0) > 0
+      : Object.keys(overload).length > 0 ? e => !!overload[String(e.entry_id)] : () => true;
     applyProgressiveOverload(exercises.filter(shouldApply), session.training_type);
   }
+  return true;
+});
 
+// ── Finishing workouts left running ───────────────────────────────────────────
+// A workout still open 2 hours after it started is finished as it is. The phone
+// app reminds before then. Only workouts started after this feature arrived
+// count (auto_finish_after_id), and routine workouts finish with their routine.
+const AUTO_FINISH_SECONDS = 2 * 60 * 60;
+if (!getSetting('auto_finish_after_id')) {
+  const maxId = db.prepare('SELECT MAX(id) AS id FROM workout_sessions').get().id || 0;
+  db.prepare("INSERT OR REPLACE INTO app_settings (key,value) VALUES ('auto_finish_after_id',?)").run(String(maxId));
+}
+// Session times are stored in UTC, mostly as 'YYYY-MM-DD HH:MM:SS'
+function parseUtc(ts) {
+  if (!ts) return null;
+  const s = String(ts);
+  const d = new Date(/[zZ]$|[+-]\d\d:?\d\d$/.test(s) ? s : s.replace(' ', 'T') + 'Z');
+  return isNaN(d) ? null : d;
+}
+// When an open session will be finished automatically (ISO), or null if it won't
+function autoFinishAt(session) {
+  if (!session || session.completed_at || session.routine_session_id) return null;
+  if (session.id <= Number(getSetting('auto_finish_after_id', '0'))) return null;
+  const start = parseUtc(session.started_at);
+  return start ? new Date(start.getTime() + AUTO_FINISH_SECONDS * 1000).toISOString() : null;
+}
+// Something happened in a session (a lift ticked): kept so an auto-finished
+// workout's time runs to its last ticked lift, not the full 2 hours
+function touchSession(sessionId) {
+  db.prepare('UPDATE workout_sessions SET last_activity_at=? WHERE id=?').run(new Date().toISOString(), sessionId);
+}
+function autoFinishSessions() {
+  try {
+    const open = db.prepare(`SELECT * FROM workout_sessions
+      WHERE completed_at IS NULL AND routine_session_id IS NULL AND id > ?`).all(Number(getSetting('auto_finish_after_id', '0')));
+    open.forEach(s => {
+      const at = autoFinishAt(s);
+      if (!at || Date.now() < Date.parse(at)) return;
+      const start = parseUtc(s.started_at), last = parseUtc(s.last_activity_at);
+      const done = db.prepare('SELECT COUNT(*) AS c FROM session_exercises WHERE session_id=? AND completed=1').get(s.id).c;
+      const duration = done && last && last > start
+        ? Math.min(AUTO_FINISH_SECONDS, Math.round((last - start) / 1000))
+        : AUTO_FINISH_SECONDS;
+      if (completeSession(s.id, { duration_seconds: duration, notes: 'Auto-finished after 2 hours', overload: 'default' })) {
+        console.log(`Auto-finished workout session ${s.id} (${done} lifts done)`);
+      }
+    });
+  } catch (e) { console.error('Auto-finish failed:', e.message); }
+}
+
+// Complete a session
+app.put('/api/sessions/:id/complete', (req, res) => {
+  const { duration_seconds=0, apply_overload=false, entry_overloads={}, notes='' } = req.body;
+  const finished = completeSession(req.params.id, { duration_seconds, notes, overload: apply_overload ? entry_overloads : false });
+  res.json({ ok:true, already_finished: !finished });
+});
+
+// Finish a session from the phone's reminder: ticks the lifts still left and
+// finishes it with the usual weight increases. max_left: refuse if more lifts
+// than that are left (the reminder only offers this with one lift to go).
+app.post('/api/sessions/:id/finish', (req, res) => {
+  const session = db.prepare('SELECT * FROM workout_sessions WHERE id=?').get(req.params.id);
+  if (!session) return res.status(404).json({ error: 'That workout no longer exists.' });
+  if (session.completed_at) return res.json({ ok: true, already_finished: true });
+  const left = db.prepare('SELECT COUNT(*) AS c FROM session_exercises WHERE session_id=? AND completed=0').get(session.id).c;
+  const maxLeft = req.body?.max_left;
+  if (maxLeft != null && left > Number(maxLeft)) {
+    return res.status(409).json({ error: `${left} lifts are still left, so it wasn't finished. Open the workout to finish it.` });
+  }
+  db.prepare('UPDATE session_exercises SET completed=1 WHERE session_id=? AND completed=0').run(session.id);
+  const start = parseUtc(session.started_at);
+  const duration = start ? Math.max(0, Math.min(AUTO_FINISH_SECONDS, Math.round((Date.now() - start) / 1000))) : 0;
+  completeSession(session.id, { duration_seconds: duration, overload: 'default' });
+  res.json({ ok: true, lifts_ticked: left });
+});
+
+// Check off an exercise in a session. A finished session can't change: the
+// workout screen then knows it was finished elsewhere (reminder, 2-hour limit).
+app.put('/api/session-exercises/:id/complete', (req, res) => {
+  const { completed } = req.body;
+  const se = db.prepare(`SELECT se.session_id, ws.completed_at FROM session_exercises se
+    JOIN workout_sessions ws ON ws.id=se.session_id WHERE se.id=?`).get(req.params.id);
+  if (se?.completed_at) return res.status(409).json({ finished: true, error: 'This workout was already finished.' });
+  // Ticking a lift ticks all its sets; unticking it unticks the last one
+  db.prepare(`UPDATE session_exercises SET completed=?,
+    sets_done = CASE WHEN ?=1 THEN sets ELSE MIN(COALESCE(sets_done,0), MAX(sets-1,0)) END WHERE id=?`)
+    .run(completed?1:0, completed?1:0, req.params.id);
+  if (se) touchSession(se.session_id);
   res.json({ ok:true });
 });
 
-// Check off an exercise in a session
-app.put('/api/session-exercises/:id/complete', (req, res) => {
-  const { completed } = req.body;
-  db.prepare('UPDATE session_exercises SET completed=? WHERE id=?').run(completed?1:0, req.params.id);
-  res.json({ ok:true });
+// Sets ticked so far for a lift in a session: { sets_done }. Fewer than all its
+// sets unticks the lift; the workout screen ticks the lift itself on the last set.
+app.put('/api/session-exercises/:id/sets', (req, res) => {
+  const se = db.prepare(`SELECT se.session_id, se.sets, ws.completed_at FROM session_exercises se
+    JOIN workout_sessions ws ON ws.id=se.session_id WHERE se.id=?`).get(req.params.id);
+  if (!se) return res.status(404).json({ error: 'Not found' });
+  if (se.completed_at) return res.status(409).json({ finished: true, error: 'This workout was already finished.' });
+  const done = Math.max(0, Math.min(se.sets || 0, parseInt(req.body?.sets_done) || 0));
+  db.prepare('UPDATE session_exercises SET sets_done=?, completed = CASE WHEN ? < sets THEN 0 ELSE completed END WHERE id=?')
+    .run(done, done, req.params.id);
+  touchSession(se.session_id);
+  res.json({ ok: true, sets_done: done });
 });
 
 // The workout entry behind a session exercise, plus the session's training type
@@ -1353,12 +1455,15 @@ app.delete('/api/bodyweight/:id', (req, res) => {
 });
 
 // ── App Settings ─────────────────────────────────────────────────────────────
+const REST_DEFAULTS = { rest_endurance: 45, rest_strength: 90, rest_other: 60 };
 app.get('/api/settings', (req, res) => {
   const rows = db.prepare('SELECT key, value FROM app_settings').all();
   const settings = {};
   rows.forEach(r => settings[r.key] = r.value);
   const token = process.env.GITHUB_EXERCISES_TOKEN || '';
   const repo  = process.env.GITHUB_EXERCISES_REPO  || '';
+  // Rest timer seconds between sets, per training type ('other': untyped workouts)
+  Object.entries(REST_DEFAULTS).forEach(([k, v]) => { if (!(k in settings)) settings[k] = String(v); });
   settings.has_exercises_token = !!token;
   settings.exercises_repo      = repo;
   res.json(settings);
@@ -1367,7 +1472,12 @@ app.get('/api/settings', (req, res) => {
 app.put('/api/settings', (req, res) => {
   // Default sets × reps for Endurance and Strength workouts
   const countKeys = Object.fromEntries(TRAINING_TYPES.flatMap(t => ['sets','reps'].map(f => [`${t}_${f}`, f])));
-  const allowed = ['backup_schedule','backup_time','backup_retain_weeks','endurance_pct','strength_pct','round_to', ...Object.keys(countKeys)];
+  const allowed = ['backup_schedule','backup_time','backup_retain_weeks','endurance_pct','strength_pct','round_to', ...Object.keys(countKeys), ...Object.keys(REST_DEFAULTS)];
+  for (const k of Object.keys(REST_DEFAULTS)) {
+    const v = Number(req.body[k]);
+    if (k in req.body && !(Number.isInteger(v) && v >= 0 && v <= 900))
+      return res.status(400).json({ error: 'Rest times must be whole seconds from 0 (off) to 900' });
+  }
   const pctKeys = { endurance_pct:'Endurance %', strength_pct:'Strength %' };
   for (const [k, label] of Object.entries(pctKeys)) {
     if (k in req.body && !validPct(req.body[k]))
@@ -1958,7 +2068,8 @@ app.post('/api/routines/:id/sessions', (req, res) => {
     });
   });
 
-  res.json({ routine_session_id: r.lastInsertRowid, session_number: sessNum, routine_name: routine.name,
+  const startedAt = db.prepare('SELECT started_at FROM routine_sessions WHERE id=?').get(r.lastInsertRowid).started_at;
+  res.json({ routine_session_id: r.lastInsertRowid, session_number: sessNum, started_at: startedAt, routine_name: routine.name,
     training_type: mode, day_sessions: daySessions });
 });
 
@@ -2024,6 +2135,7 @@ app.get('/api/routine-sessions/:id/resume', (req, res) => {
   const result = {
     routine_session_id: routineSession.id,
     session_number: routineSession.session_number,
+    started_at: routineSession.started_at,
     routine_name: routine.name,
     training_type: routineSession.training_type || '',
     day_sessions: daySessions.map(ds => {
@@ -2062,7 +2174,7 @@ app.delete('/api/routine-sessions/:id', (req, res) => {
 });
 
 app.get('/api/routines/:id/sessions', (req, res) => {
-  const sessions = db.prepare('SELECT * FROM routine_sessions WHERE routine_id=? ORDER BY session_number ASC').all(req.params.id);
+  const sessions = db.prepare('SELECT * FROM routine_sessions WHERE routine_id=? ORDER BY started_at ASC, id ASC').all(req.params.id);
   res.json(sessions.map(s => ({
     ...s,
     progress_data: (() => { try { return JSON.parse(s.progress_data||'{}'); } catch(e) { return {}; } })()
@@ -2152,3 +2264,7 @@ app.use(express.static(frontendBuild));
 app.get('*', (req, res) => res.sendFile(path.join(frontendBuild, 'index.html')));
 
 app.listen(PORT, () => console.log(`Forge API running on :${PORT}`));
+
+// Finish workouts left running for 2 hours: now, then every minute
+autoFinishSessions();
+setInterval(autoFinishSessions, 60 * 1000);
