@@ -2074,12 +2074,25 @@ app.post('/api/routines/:id/sessions', (req, res) => {
 });
 
 // Complete a routine session
+// day_overloads: [{ session_id, apply_overload, entry_overloads }] — entry_overloads
+// { entryId: bool } picks the lifts to raise; without it (older app) every ticked
+// lift of that workout goes up. A routine that's already finished is left alone.
 app.put('/api/routine-sessions/:id/complete', (req, res) => {
   const { duration_seconds=0, day_overloads=[] } = req.body;
-  db.prepare('UPDATE routine_sessions SET completed_at=CURRENT_TIMESTAMP,duration_seconds=? WHERE id=?').run(duration_seconds, req.params.id);
+  const finished = db.transaction(() => {
+    const rs = db.prepare('SELECT completed_at FROM routine_sessions WHERE id=?').get(req.params.id);
+    if (rs?.completed_at) return false;
+    completeRoutineDays(req.params.id, duration_seconds, day_overloads);
+    return true;
+  })();
+  res.json({ ok:true, already_finished: !finished });
+});
+
+function completeRoutineDays(routineSessionId, duration_seconds, day_overloads) {
+  db.prepare('UPDATE routine_sessions SET completed_at=CURRENT_TIMESTAMP,duration_seconds=? WHERE id=?').run(duration_seconds, routineSessionId);
 
   // Complete each day session and apply overload if requested
-  day_overloads.forEach(({ session_id, apply_overload }) => {
+  day_overloads.forEach(({ session_id, apply_overload, entry_overloads }) => {
     db.prepare('UPDATE workout_sessions SET completed_at=CURRENT_TIMESTAMP,duration_seconds=? WHERE id=?').run(duration_seconds, session_id);
     const ws = db.prepare('SELECT day_id, training_type FROM workout_sessions WHERE id=?').get(session_id);
     const exercises = db.prepare('SELECT * FROM session_exercises WHERE session_id=?').all(session_id);
@@ -2087,15 +2100,21 @@ app.put('/api/routine-sessions/:id/complete', (req, res) => {
       db.prepare(`INSERT INTO workout_logs (day_id,entry_id,exercise_id,exercise_type,weight,sets,reps,distance,distance_unit,duration_minutes,target_speed,training_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(ws?.day_id, e.entry_id, e.exercise_id, 'strength', e.weight, e.sets, e.reps, e.distance||0, e.distance_unit||'miles', e.duration_minutes||0, e.target_speed||0, ws?.training_type || '');
     });
-    if (apply_overload) applyProgressiveOverload(exercises, ws?.training_type);
+    if (apply_overload) {
+      const picked = entry_overloads && typeof entry_overloads === 'object' && Object.keys(entry_overloads).length
+        ? exercises.filter(e => !!entry_overloads[String(e.entry_id)])
+        : exercises;
+      applyProgressiveOverload(picked, ws?.training_type);
+    }
   });
-  res.json({ ok:true });
-});
+}
 
 // Save routine progress
 app.put('/api/routine-sessions/:id/progress', express.json(), (req, res) => {
-  const { elapsed_seconds=0, cardio_timers={} } = req.body;
-  const progress = JSON.stringify({ elapsed_seconds, cardio_timers, saved_at: new Date().toISOString() });
+  const { elapsed_seconds=0, cardio_timers={}, overloads={} } = req.body;
+  // overloads: the lifts checked to go up next time { entryId: true }
+  const progress = JSON.stringify({ elapsed_seconds, cardio_timers,
+    overloads: overloads && typeof overloads === 'object' ? overloads : {}, saved_at: new Date().toISOString() });
   db.prepare('UPDATE routine_sessions SET progress_data=?, duration_seconds=? WHERE id=?')
     .run(progress, elapsed_seconds, req.params.id);
   res.json({ ok:true });
@@ -2138,6 +2157,8 @@ app.get('/api/routine-sessions/:id/resume', (req, res) => {
     started_at: routineSession.started_at,
     routine_name: routine.name,
     training_type: routineSession.training_type || '',
+    // The time and cardio timers saved while it ran, so they pick up where they were
+    saved_progress: (() => { try { return JSON.parse(routineSession.progress_data || '{}'); } catch (e) { return {}; } })(),
     day_sessions: daySessions.map(ds => {
       const exRows = db.prepare(`
         SELECT se.*, e.name as exercise_name, e.primary_muscles, e.secondary_muscles,

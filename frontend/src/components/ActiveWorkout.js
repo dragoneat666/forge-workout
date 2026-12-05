@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { DEFAULT_MODES, MODE_LABEL, deriveWeights, liftSettings } from '../trainingWeights';
 
 import { apiFetch, serverPath, isNative } from '../server';
-import { scheduleWorkoutReminders, cancelWorkoutReminders, scheduleRestEnd, cancelRestEnd } from '../reminders';
+import { scheduleWorkoutReminders, cancelWorkoutReminders, scheduleRestEnd, cancelRestEnd, cancelCardioStages } from '../reminders';
+import CardioStageTimer from './CardioStageTimer';
 import { parseUtc, sessionLabel } from '../dates';
 
 const AUTO_FINISH_SECONDS = 2 * 60 * 60;
@@ -100,6 +101,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
     clearInterval(saveRef.current);
     cancelWorkoutReminders(session.id);
     cancelRestEnd();
+    sessionData.exercises.forEach(e => cancelCardioStages(e.id));
     if (message) window.alert(message);
     onComplete();
   };
@@ -107,14 +109,15 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
     ? 'This workout was left running for 2 hours, so it was finished as it was.'
     : 'This workout was already finished.');
 
-  // Saves the time and cardio stages; the reply says if it was finished meanwhile
+  // Saves the time and cardio stages; the reply says if it was finished meanwhile.
+  // Returns the save, so leaving the screen can wait for it before reloading.
   const saveProgress = () => {
-    if (endedRef.current) return;
+    if (endedRef.current) return undefined;
     const cardioTimers = {};
     Object.entries(cardioTimerRefs.current).forEach(([id, data]) => {
       if (data) cardioTimers[id] = data;
     });
-    apiFetch(`/api/sessions/${session.id}/progress`, {
+    return apiFetch(`/api/sessions/${session.id}/progress`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ elapsed_seconds: elapsedRef.current, cardio_timers: cardioTimers }),
@@ -150,9 +153,11 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
       }
       setElapsed(elapsedRef.current);
     }, 1000);
-    // Save progress every 30 seconds, and check right away on coming back to the app
+    // Save progress every 30 seconds, when the phone locks or the app is left
+    // (so a running cardio timer is kept), and on coming back, which also
+    // checks whether the workout was finished meanwhile
     saveRef.current = setInterval(saveProgress, 30000);
-    const onVisible = () => { if (!document.hidden) saveProgress(); };
+    const onVisible = () => saveProgress();
     const onFinished = e => { if (String(e.detail?.sessionId) === String(session.id)) finishedElsewhere(null); };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('forge:workout-finished', onFinished);
@@ -233,6 +238,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
     const newVal = !ex.completed;
     const res = await api.put(`/session-exercises/${ex.id}/complete`, { completed: newVal });
     if (res?.finished) { finishedElsewhere(finishedMessage()); return; }
+    if (newVal) cancelCardioStages(ex.id);   // its cardio timer (if any) is done with
     // Ticking a lift ticks all its sets; unticking it unticks the last one
     setSessionData(prev => ({
       ...prev,
@@ -305,6 +311,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
     clearInterval(saveRef.current);
     cancelWorkoutReminders(sessionData.id);
     cancelRestEnd();
+    sessionData.exercises.forEach(e => cancelCardioStages(e.id));
     onComplete();
   };
 
@@ -344,7 +351,7 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
       <div className="flex-between mb-16">
         <div className="flex-center gap-12">
           <button className="btn btn-ghost btn-sm" data-back onClick={() => {
-            if (window.confirm('End workout without completing?')) onBack();
+            if (window.confirm('End workout without completing?')) onBack(saveProgress());
           }}>← Back</button>
           <div>
             <h1 className="section-title" style={{ marginBottom:0 }}>{day.name}</h1>
@@ -493,6 +500,8 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
                       {isCardio && Array.isArray(ex.cardio_stages) && ex.cardio_stages.length > 0 && !ex.completed && (
                         <CardioStageTimer
                           key={ex.id}
+                          timerId={ex.id}
+                          name={ex.exercise_name}
                           stages={ex.cardio_stages}
                           mode={ex.cardio_mode || 'treadmill'}
                           savedState={savedProgress.cardio_timers?.[String(ex.id)]}
@@ -688,112 +697,6 @@ function ExerciseNote({ note, onChange }) {
           style={{ background:'none', border:'none', color:'var(--text3)', cursor:'pointer',
             fontSize:11, padding:0, textDecoration:'underline dotted' }}>+ add note</button>
       )}
-    </div>
-  );
-}
-
-function CardioStageTimer({ stages, mode, savedState=null, onStateChange=null }) {
-  const [running,      setRunning]      = React.useState(false);
-  const [elapsed,      setElapsed]      = React.useState(() => {
-    if (!savedState) return 0;
-    // Restore from saved state: calculate total elapsed from stage index + stage elapsed
-    let total = 0;
-    for (let i = 0; i < (savedState.stage_index||0); i++) total += (stages[i]?.duration_seconds||0);
-    total += (savedState.stage_elapsed||0);
-    const totalDur = stages.reduce((s, st) => s + (st.duration_seconds||0), 0);
-    return Math.min(total, Math.max(0, totalDur - 1)); // never restore as "done"
-    
-  });
-  const [prevStageIdx, setPrevStageIdx] = React.useState(-1);
-  const timerRef = React.useRef(null);
-
-  const totalDuration = stages.reduce((s, st) => s + (st.duration_seconds||0), 0);
-
-  // Figure out current stage
-  let currentStageIdx = stages.length - 1;
-  let stageElapsed = elapsed;
-  for (let i = 0; i < stages.length; i++) {
-    const dur = stages[i].duration_seconds || 0;
-    if (stageElapsed < dur) { currentStageIdx = i; break; }
-    stageElapsed -= dur;
-  }
-
-  // Chime on stage change
-  React.useEffect(() => {
-    if (currentStageIdx !== prevStageIdx && prevStageIdx !== -1 && elapsed > 0) playChime();
-    setPrevStageIdx(currentStageIdx);
-  }, [currentStageIdx]);
-
-  // Report state to parent for persistence
-  React.useEffect(() => {
-    if (onStateChange && running) {
-      onStateChange({ stage_index: currentStageIdx, stage_elapsed: stageRemaining > 0 ? (stages[currentStageIdx]?.duration_seconds||0) - stageRemaining : 0 });
-    }
-  }, [elapsed]);
-
-  const toggle = () => {
-    if (running) { clearInterval(timerRef.current); setRunning(false); }
-    else {
-      timerRef.current = setInterval(() => setElapsed(e => Math.min(e+1, totalDuration)), 1000);
-      setRunning(true);
-    }
-  };
-  React.useEffect(() => () => clearInterval(timerRef.current), []);
-
-  const stageRemaining = (() => {
-    let s = elapsed;
-    for (let i = 0; i < stages.length; i++) {
-      const dur = stages[i].duration_seconds || 0;
-      if (s < dur) return dur - s;
-      s -= dur;
-    }
-    return 0;
-  })();
-
-  const fmt = s => `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;
-  const done = elapsed >= totalDuration;
-  const EFFORT_LABELS = { easy:'Easy', moderate:'Moderate', hard:'Hard', sprint:'Sprint' };
-
-  return (
-    <div style={{ marginTop:8, background:'var(--bg2)', borderRadius:8, padding:10 }}>
-      <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:8, flexWrap:'wrap' }}>
-        <button onClick={toggle}
-          style={{ padding:'4px 12px', borderRadius:6, border:'1px solid var(--accent)',
-            background: running ? 'var(--accent)' : 'transparent',
-            color: running ? '#000' : 'var(--accent)', cursor:'pointer', fontSize:11, fontWeight:700 }}>
-          {done ? '✓ Done' : running ? '⏸ Pause' : elapsed===0 ? '▶ Start' : '▶ Resume'}
-        </button>
-        {!done && <span style={{ fontSize:11, color:'var(--text3)' }}>
-          Total: {fmt(totalDuration - elapsed)} left
-        </span>}
-        {running && !done && <span style={{ fontSize:11, color:'var(--accent)', fontWeight:700 }}>
-          Stage: {fmt(stageRemaining)}
-        </span>}
-        {elapsed > 0 && !done && (
-          <button onClick={() => { clearInterval(timerRef.current); setElapsed(0); setRunning(false); }}
-            style={{ background:'none', border:'none', color:'var(--text3)', cursor:'pointer', fontSize:11 }}>Reset</button>
-        )}
-      </div>
-      <div style={{ display:'flex', gap:4, flexWrap:'wrap' }}>
-        {stages.map((s, i) => {
-          const pastEnd = elapsed >= stages.slice(0, i+1).reduce((sum,st) => sum+(st.duration_seconds||0), 0);
-          const isCurrent = i === currentStageIdx && elapsed > 0 && !done;
-          const isPast = pastEnd && !isCurrent;
-          return (
-            <div key={i} style={{
-              padding:'4px 10px', borderRadius:6, fontSize:11, fontWeight:600, transition:'all 0.2s',
-              background: isCurrent ? 'var(--accent)' : isPast ? '#34c75930' : 'var(--bg4)',
-              border: `1px solid ${isCurrent ? 'var(--accent)' : isPast ? '#34c75950' : 'var(--border)'}`,
-              color: isCurrent ? '#000' : isPast ? 'var(--green)' : 'var(--text2)',
-            }}>
-              {fmt(s.duration_seconds||0)} —{' '}
-              {mode === 'outdoor'
-                ? (EFFORT_LABELS[s.effort] || s.effort)
-                : `${s.speed||0}mph${s.incline ? ` / ${s.incline}% incline` : ''}`}
-            </div>
-          );
-        })}
-      </div>
     </div>
   );
 }

@@ -103,7 +103,7 @@ export default function RoutineDetail({ routine: initialRoutine, days, onBack, o
         days={days}
         savedProgress={activeSession.saved_progress || {}}
         onComplete={handleSessionComplete}
-        onBack={() => setActiveSession(null)}
+        onBack={saved => { setActiveSession(null); Promise.resolve(saved).finally(load); }}
         api={api}
       />
     );

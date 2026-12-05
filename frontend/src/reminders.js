@@ -15,6 +15,10 @@ const CHANNEL = 'workout';
 const FINISH_TYPE = 'finish-workout';
 const REST_CHANNEL = 'rest';
 const REST_ID = 7;   // workout ids are sessionId*10+k, always 11 or more
+const CARDIO_CHANNEL = 'cardio';
+// Cardio stage changes: 20 ids per timer (0 = done, 1-19 = stage 2-20), far
+// above the workout ids. timerId is the session exercise's id.
+const cardioId = (timerId, k) => 2000000000 + (Number(timerId) % 100000) * 20 + k;
 // Notification ids per workout: reminders 1 and 2, then the "finished" notice
 const idsFor = sessionId => [1, 2, 3].map(k => Number(sessionId) * 10 + k);
 
@@ -30,6 +34,10 @@ function setup() {
       });
       await LocalNotifications.createChannel({
         id: REST_CHANNEL, name: 'Rest timer', description: 'Rest between sets is over',
+        importance: 4, vibration: true,
+      });
+      await LocalNotifications.createChannel({
+        id: CARDIO_CHANNEL, name: 'Cardio stages', description: 'Time to change speed or incline',
         importance: 4, vibration: true,
       });
       await LocalNotifications.registerActionTypes({
@@ -162,4 +170,34 @@ async function clearRest() {
 export function cancelRestEnd() {
   if (!isNative) return Promise.resolve();
   return inTurn(clearRest);
+}
+
+// ── Cardio stages ────────────────────────────────────────────────────────────
+// A running cardio timer buzzes at each stage change and at the end.
+// items: [{ k, at (ms), title, body }], k as in cardioId. Replaces any it had.
+export function scheduleCardioStages({ timerId, items }) {
+  if (!isNative || !timerId) return Promise.resolve();
+  return inTurn(async () => {
+    await setup();
+    if (!(await allowed())) return;
+    await clearCardio(timerId);
+    const now = Date.now();
+    const list = items.filter(it => it.k >= 0 && it.k < 20 && it.at > now + 500).map(it => ({
+      id: cardioId(timerId, it.k), channelId: CARDIO_CHANNEL, title: it.title, body: it.body,
+      schedule: { at: new Date(it.at), allowWhileIdle: true },
+    }));
+    if (list.length) await LocalNotifications.schedule({ notifications: list });
+  });
+}
+
+async function clearCardio(timerId) {
+  const ids = Array.from({ length: 20 }, (_, k) => cardioId(timerId, k));
+  await LocalNotifications.cancel({ notifications: ids.map(id => ({ id })) }).catch(() => {});
+  await LocalNotifications.removeDeliveredNotificationsById({ ids }).catch(() => {});
+}
+
+// The timer was paused or reset, or its exercise ticked or the workout ended
+export function cancelCardioStages(timerId) {
+  if (!isNative || !timerId) return Promise.resolve();
+  return inTurn(() => clearCardio(timerId));
 }

@@ -169,7 +169,8 @@ export default function DayDetail({ day, exercises, onBack, onReload, api, resum
         exercises={exercises}
         savedProgress={activeSession.progress_data || {}}
         onComplete={handleSessionComplete}
-        onBack={() => setActiveSession(null)}
+        // Reload the list once the last save is in, so Resume picks up where it was left
+        onBack={saved => { setActiveSession(null); Promise.resolve(saved).finally(loadSessions); }}
         api={api}
       />
     );
