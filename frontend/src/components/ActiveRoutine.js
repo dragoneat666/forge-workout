@@ -5,6 +5,7 @@ import { apiFetch } from '../server';
 import { sessionLabel, parseUtc } from '../dates';
 import { cancelCardioStages } from '../reminders';
 import CardioStageTimer from './CardioStageTimer';
+import PlateLoad from './PlateLoad';
 
 const isCardioEx = e => (e.exercise_type || e.ex_type || 'strength') === 'cardio';
 // Lifts whose weight can go up next time (strength lifts from the workout itself)
@@ -245,6 +246,11 @@ export default function ActiveRoutine({ session, routine, days, onComplete, onBa
                                   </div>
                                 ))}
                               </div>
+                            )}
+                            {/* Plate lifts: what goes on each side (the heavy last set too) */}
+                            {!isCardio && <PlateLoad weight={ex.weight} ex={ex} label={setBreakdown ? (setBreakdown.length > 2 ? `Sets 1–${setBreakdown.length - 1}:` : 'Set 1:') : null} />}
+                            {!isCardio && setBreakdown && Number(ex.weight) > 0 && (
+                              <PlateLoad weight={setBreakdown[setBreakdown.length - 1].weight} ex={ex} label={`🔥 Set ${setBreakdown.length}:`} />
                             )}
                             {hasStages && !ex.completed && (
                               <CardioStageTimer

@@ -211,6 +211,12 @@ safeAlter('session_exercises', 'last_set_bump_type', "TEXT DEFAULT 'flat'");
 safeAlter('session_exercises', 'last_set_bump_value', 'REAL DEFAULT 10');
 safeAlter('exercises', 'uuid', "TEXT DEFAULT ''");
 safeAlter('exercises', 'model_url', "TEXT DEFAULT ''");
+// Machine type: '' (not set), 'stack', 'cable', 'plates' (free weights loaded with
+// plates), 'dumbbells', 'bodyweight'. Plate lifts log the total weight; the workout
+// screen shows what goes on each side (plate_sides 2 or 1) after the bar (bar_weight, 0 = none).
+safeAlter('exercises', 'machine_type', "TEXT DEFAULT ''");
+safeAlter('exercises', 'plate_sides', 'INTEGER DEFAULT 2');
+safeAlter('exercises', 'bar_weight', 'REAL DEFAULT 0');
 // 'strength' | 'endurance' links the entry's weight to that lift's training weight; '' = unlinked (legacy)
 safeAlter('workout_entries', 'training_type', "TEXT DEFAULT ''");
 // Per-lift percentage overrides; NULL = follow the global percentages
@@ -712,19 +718,35 @@ app.get('/api/exercises', (req, res) => {
   });
   res.json(exercises);
 });
+const MACHINE_TYPES = ['', 'stack', 'cable', 'plates', 'dumbbells', 'bodyweight'];
+// The machine fields from a request, keeping the exercise's current values for any left out
+function machineFields(body, existing = {}) {
+  const type = body.machine_type !== undefined ? body.machine_type : (existing.machine_type || '');
+  const sides = body.plate_sides !== undefined ? body.plate_sides : (existing.plate_sides ?? 2);
+  const bar = body.bar_weight !== undefined ? body.bar_weight : (existing.bar_weight || 0);
+  return {
+    machine_type: MACHINE_TYPES.includes(type) ? type : '',
+    plate_sides:  Number(sides) === 1 ? 1 : 2,
+    bar_weight:   Number(bar) > 0 && Number(bar) <= 200 ? Number(bar) : 0,
+  };
+}
 app.post('/api/exercises', (req, res) => {
   const { name, primary_muscles=[], secondary_muscles=[], exercise_type='strength', description='' } = req.body;
   if (!name) return res.status(400).json({ error:'Name required' });
+  const m = machineFields(req.body);
   try {
     const uuid = generateUUID();
-    const r = db.prepare('INSERT INTO exercises (name,primary_muscles,secondary_muscles,custom,exercise_type,description,uuid) VALUES (?,?,?,1,?,?,?)').run(name, JSON.stringify(primary_muscles), JSON.stringify(secondary_muscles), exercise_type, description, uuid);
+    const r = db.prepare('INSERT INTO exercises (name,primary_muscles,secondary_muscles,custom,exercise_type,description,uuid,machine_type,plate_sides,bar_weight) VALUES (?,?,?,1,?,?,?,?,?,?)').run(name, JSON.stringify(primary_muscles), JSON.stringify(secondary_muscles), exercise_type, description, uuid, m.machine_type, m.plate_sides, m.bar_weight);
     res.json(parseEx(db.prepare('SELECT * FROM exercises WHERE id=?').get(r.lastInsertRowid)));
   } catch(e) { res.status(400).json({ error:'Name already exists' }); }
 });
 app.put('/api/exercises/:id', (req, res) => {
   const { name, primary_muscles, secondary_muscles, exercise_type, description='' } = req.body;
-  db.prepare('UPDATE exercises SET name=?,primary_muscles=?,secondary_muscles=?,exercise_type=?,description=? WHERE id=?')
-    .run(name, JSON.stringify(primary_muscles), JSON.stringify(secondary_muscles), exercise_type, description, req.params.id);
+  const existing = db.prepare('SELECT * FROM exercises WHERE id=?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error:'Exercise not found' });
+  const m = machineFields(req.body, existing);
+  db.prepare('UPDATE exercises SET name=?,primary_muscles=?,secondary_muscles=?,exercise_type=?,description=?,machine_type=?,plate_sides=?,bar_weight=? WHERE id=?')
+    .run(name, JSON.stringify(primary_muscles), JSON.stringify(secondary_muscles), exercise_type, description, m.machine_type, m.plate_sides, m.bar_weight, req.params.id);
   res.json(parseEx(db.prepare('SELECT * FROM exercises WHERE id=?').get(req.params.id)));
 });
 app.delete('/api/exercises/:id', (req, res) => {
@@ -907,6 +929,7 @@ app.get('/api/days/:dayId/sessions', (req, res) => {
            se.completed, se.temporary, COALESCE(se.note, '') as note, COALESCE(se.sets_done, 0) as sets_done,
            e.name as exercise_name, e.primary_muscles, e.secondary_muscles,
            e.image_path, e.description as exercise_description, e.exercise_type as ex_type,
+           e.machine_type, e.plate_sides, e.bar_weight,
            we.cardio_mode, we.cardio_stages
     FROM session_exercises se
     JOIN exercises e ON e.id=se.exercise_id
@@ -950,6 +973,7 @@ function copyEntriesToSession(sessionId, dayId, mode) {
 function sessionExerciseRows(sessionId) {
   return db.prepare(`SELECT se.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,
     e.image_path,e.description as exercise_description,e.exercise_type as ex_type,
+    e.machine_type,e.plate_sides,e.bar_weight,
     we.cardio_mode,we.cardio_stages
     FROM session_exercises se
     JOIN exercises e ON e.id=se.exercise_id
@@ -1004,7 +1028,8 @@ app.post('/api/sessions/:id/temp-exercise', express.json(), (req, res) => {
     VALUES (?,?,NULL,?,?,?,0,'miles',0,0,0,'flat',10,0,1,'(Added during session)')`)
     .run(req.params.id, exercise_id, plan?.weight || 0, plan?.sets || 3, plan?.reps || 10);
   const newEx = db.prepare(`SELECT se.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,
-    e.exercise_type as ex_type,e.image_path,e.description as exercise_description
+    e.exercise_type as ex_type,e.image_path,e.description as exercise_description,
+    e.machine_type,e.plate_sides,e.bar_weight
     FROM session_exercises se JOIN exercises e ON e.id=se.exercise_id WHERE se.id=?`).get(r.lastInsertRowid);
   res.json({
     ...newEx,
@@ -1272,7 +1297,8 @@ app.post('/api/sessions/:id/exercises', (req, res) => {
     if (mode) applyTrainingWeight(exercise_id, mode, parseFloat(weight) || 0);
   }
 
-  const row = db.prepare(`SELECT se.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,e.image_path,e.description as exercise_description
+  const row = db.prepare(`SELECT se.*,e.name as exercise_name,e.primary_muscles,e.secondary_muscles,e.image_path,e.description as exercise_description,
+    e.machine_type,e.plate_sides,e.bar_weight
     FROM session_exercises se JOIN exercises e ON e.id=se.exercise_id WHERE se.id=?`).get(r.lastInsertRowid);
   res.json({ ...row, primary_muscles:JSON.parse(row.primary_muscles), secondary_muscles:JSON.parse(row.secondary_muscles) });
 });
@@ -1750,6 +1776,7 @@ function buildUserDataJson() {
     })),
     workout_logs: db.prepare('SELECT * FROM workout_logs').all(),
     exercise_maxes: db.prepare('SELECT * FROM exercise_maxes').all(),
+    machine_settings: db.prepare("SELECT id, name, machine_type, plate_sides, bar_weight FROM exercises WHERE COALESCE(machine_type,'') != ''").all(),
     body_weight_logs: db.prepare('SELECT * FROM body_weight_logs').all(),
   };
 }
@@ -1876,6 +1903,10 @@ app.post('/api/backup/restore-json', express.json({ limit: '50mb' }), (req, res)
       if (data.custom_exercises?.length) {
         const ins = db.prepare('INSERT OR REPLACE INTO exercises (id,name,primary_muscles,secondary_muscles,custom,exercise_type,description,image_path) VALUES (?,?,?,?,1,?,?,?)');
         data.custom_exercises.forEach(e => ins.run(e.id, e.name, JSON.stringify(e.primary_muscles), JSON.stringify(e.secondary_muscles), e.exercise_type||'strength', e.description||'', e.image_path||''));
+      }
+      if (data.machine_settings?.length) {
+        const upd = db.prepare('UPDATE exercises SET machine_type=?, plate_sides=?, bar_weight=? WHERE id=?');
+        data.machine_settings.forEach(e => { const m = machineFields(e); upd.run(m.machine_type, m.plate_sides, m.bar_weight, e.id); });
       }
       if (data.equipment?.length) {
         const ins = db.prepare('INSERT OR REPLACE INTO equipment (id,name,description,sort_order) VALUES (?,?,?,?)');
@@ -2163,6 +2194,7 @@ app.get('/api/routine-sessions/:id/resume', (req, res) => {
       const exRows = db.prepare(`
         SELECT se.*, e.name as exercise_name, e.primary_muscles, e.secondary_muscles,
                e.image_path, e.description as exercise_description, e.exercise_type as ex_type,
+               e.machine_type, e.plate_sides, e.bar_weight,
                we.cardio_mode, we.cardio_stages
         FROM session_exercises se
         JOIN exercises e ON e.id=se.exercise_id

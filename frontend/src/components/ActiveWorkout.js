@@ -4,6 +4,7 @@ import { DEFAULT_MODES, MODE_LABEL, deriveWeights, liftSettings } from '../train
 import { apiFetch, serverPath, isNative } from '../server';
 import { scheduleWorkoutReminders, cancelWorkoutReminders, scheduleRestEnd, cancelRestEnd, cancelCardioStages } from '../reminders';
 import CardioStageTimer from './CardioStageTimer';
+import PlateLoad from './PlateLoad';
 import { parseUtc, sessionLabel } from '../dates';
 
 const AUTO_FINISH_SECONDS = 2 * 60 * 60;
@@ -484,6 +485,12 @@ export default function ActiveWorkout({ session, day, exercises, onComplete, onB
                             </button>
                           )}
                         </div>
+                      )}
+
+                      {/* Plate lifts: what goes on each side (the heavy last set too) */}
+                      {!isCardio && <PlateLoad weight={ex.weight} ex={ex} label={setBreakdown ? (setBreakdown.length > 2 ? `Sets 1–${setBreakdown.length - 1}:` : 'Set 1:') : null} />}
+                      {!isCardio && setBreakdown && Number(ex.weight) > 0 && (
+                        <PlateLoad weight={setBreakdown[setBreakdown.length - 1].weight} ex={ex} label={`🔥 Set ${setBreakdown.length}:`} />
                       )}
 
                       {isCardio && (

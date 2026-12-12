@@ -3,6 +3,7 @@ import ModelViewer from './ModelViewer';
 import BodyDiagram, { MUSCLE_GROUPS } from './BodyDiagram';
 
 import { apiFetch, serverPath } from '../server';
+import { MACHINE_TYPES, machineLabel, DEFAULT_BAR } from '../plates';
 function loadSavedMuscles() {
   try {
     const s = localStorage.getItem('forge_muscle_aliases');
@@ -193,6 +194,13 @@ export default function ExerciseLibrary({ exercises, onReload, api }) {
                       border:'1px solid', borderColor: ex.exercise_type==='cardio' ? '#4af4' : '#ff6b3540' }}>
                       {ex.exercise_type==='cardio' ? 'Cardio' : 'Strength'}
                     </span>
+                    {ex.exercise_type !== 'cardio' && ex.machine_type && (
+                      <span style={{ fontSize:10, color:'var(--accent)', background:'#e8ff0012', borderRadius:99,
+                        padding:'1px 7px', border:'1px solid #e8ff0040' }}>
+                        {machineLabel(ex.machine_type)}
+                        {ex.machine_type === 'plates' && ` · ${Number(ex.plate_sides) === 1 ? '1 side' : '2 sides'}${Number(ex.bar_weight) > 0 ? ` · bar ${ex.bar_weight}` : ''}`}
+                      </span>
+                    )}
                     {(ex.primary_muscles||[]).map(m => <span key={m} className="tag tag-primary" style={{ fontSize:10 }}>{getLabel(m)}</span>)}
                     {(ex.secondary_muscles||[]).map(m => <span key={m} className="tag tag-secondary" style={{ fontSize:10 }}>{getLabel(m)}</span>)}
                     {ex.image_path && <span style={{ fontSize:10, color:'var(--text3)' }}>📷</span>}
@@ -367,6 +375,10 @@ function ExerciseFormModal({ title, initial, onSave, onClose }) {
   const [primaryMuscles, setPrimaryMuscles] = useState(initial?.primary_muscles || []);
   const [secondaryMuscles,setSecondaryMuscles] = useState(initial?.secondary_muscles || []);
   const [exerciseType,   setExerciseType]   = useState(initial?.exercise_type || 'strength');
+  const [machineType,    setMachineType]    = useState(initial?.machine_type || '');
+  const [twoSides,       setTwoSides]       = useState(Number(initial?.plate_sides ?? 2) !== 1);
+  const [hasBar,         setHasBar]         = useState(Number(initial?.bar_weight) > 0);
+  const [barWeight,      setBarWeight]      = useState(Number(initial?.bar_weight) > 0 ? initial.bar_weight : DEFAULT_BAR);
   const [description,    setDescription]    = useState(initial?.description || '');
   const [muscleSearch,   setMuscleSearch]   = useState('');
   const [pendingImage,   setPendingImage]   = useState(null);   // File object waiting to upload
@@ -422,6 +434,40 @@ function ExerciseFormModal({ title, initial, onSave, onClose }) {
           </div>
         </div>
 
+        {exerciseType === 'strength' && (
+          <div className="form-group">
+            <label className="form-label">Machine type</label>
+            <select className="form-select" value={machineType} onChange={e=>setMachineType(e.target.value)}>
+              {MACHINE_TYPES.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
+            </select>
+            {machineType === 'plates' && (
+              <div style={{ marginTop:8, display:'flex', flexDirection:'column', gap:8 }}>
+                <label style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer', fontSize:13 }}>
+                  <input type="checkbox" checked={twoSides} onChange={e=>setTwoSides(e.target.checked)}
+                    style={{ width:16, height:16, accentColor:'var(--accent)' }} />
+                  Plates go on both sides
+                </label>
+                <div style={{ display:'flex', alignItems:'center', gap:8, flexWrap:'wrap', fontSize:13 }}>
+                  <label style={{ display:'flex', alignItems:'center', gap:8, cursor:'pointer' }}>
+                    <input type="checkbox" checked={hasBar} onChange={e=>setHasBar(e.target.checked)}
+                      style={{ width:16, height:16, accentColor:'var(--accent)' }} />
+                    Weight includes a bar
+                  </label>
+                  {hasBar && (<>
+                    <input type="number" min="1" max="200" step="0.5" value={barWeight} aria-label="Bar weight"
+                      onChange={e=>setBarWeight(e.target.value)} className="form-input"
+                      style={{ width:80, padding:'4px 8px' }} />
+                    <span style={{ color:'var(--text3)' }}>lbs</span>
+                  </>)}
+                </div>
+                <div style={{ fontSize:11, color:'var(--text3)' }}>
+                  The weight is everything loaded{hasBar ? ', bar included' : ''}. Workouts show what goes {twoSides ? 'on each side' : 'on the one side'}.
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="form-group">
           <label className="form-label">Description (optional)</label>
           <textarea className="form-input" value={description} onChange={e=>setDescription(e.target.value)}
@@ -471,7 +517,10 @@ function ExerciseFormModal({ title, initial, onSave, onClose }) {
 
         <div className="modal-actions">
           <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
-          <button className="btn btn-primary" onClick={()=>{ if(!name.trim()) return alert('Name required'); onSave({name:name.trim(),primary_muscles:primaryMuscles,secondary_muscles:secondaryMuscles,exercise_type:exerciseType,description,pendingImage}); }}>
+          <button className="btn btn-primary" onClick={()=>{ if(!name.trim()) return alert('Name required'); onSave({name:name.trim(),primary_muscles:primaryMuscles,secondary_muscles:secondaryMuscles,exercise_type:exerciseType,description,pendingImage,
+              machine_type: exerciseType === 'strength' ? machineType : '',
+              plate_sides: twoSides ? 2 : 1,
+              bar_weight: machineType === 'plates' && hasBar ? (Number(barWeight) || DEFAULT_BAR) : 0}); }}>
             Save Exercise
           </button>
         </div>
